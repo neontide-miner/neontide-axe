@@ -2,8 +2,8 @@
   "version": "neontide-0.1.0-exp",
   "upstream_commit": "d212a0f948cb3ffd90c7ca9572e9b2cf2d865d80",
   "source_archive_sha256": "6d3de6418af453eb8b775b7b9c19b678f7d44d1f10a34242c87e792352fe5e75",
-  "result": "Focused host checks passed; full firmware compilation and hardware test pending.",
-  "full_esp_idf_build": false,
+  "result": "Focused host checks and full ESP-IDF firmware compilation passed; hardware operation and performance trial pending.",
+  "full_esp_idf_build": true,
   "hardware_test": false,
   "performance_advantage_demonstrated": false,
   "checks": [
@@ -41,7 +41,7 @@
   "sanitizer_note": "Queue and result integration checks used AddressSanitizer and UndefinedBehaviorSanitizer with LeakSanitizer disabled under ptrace. Ownership is also checked by the harness.",
   "upstream_design": "https://github.com/bitaxeorg/ESP-Miner/pull/2087",
   "limits": [
-    "RTOS scheduling, ESP-IDF linking, hardware UART and power behavior were not tested.",
+    "On-device RTOS scheduling, hardware UART, thermal and power behavior were not tested. ESP-IDF compilation and linking passed in GitHub Actions.",
     "V1 uses the async path. V2 transport remains synchronous.",
     "Candidate detection identifies a hash meeting nBits, not an accepted block.",
     "Ordinary queue overflow is counted and dropped. Direct block candidates bypass that queue policy; network or snapshot-allocation failures can still prevent delivery."
@@ -55,5 +55,29 @@
       "repeat application is idempotent",
       "unexpected local source edits are refused"
     ]
+  },
+  "firmware_ci": {
+    "status": "success",
+    "date": "2026-12-08",
+    "repository": "neontide-miner/neontide-axe",
+    "build_kit_commit": "6db74ae180f9e6f328e7b4ef68071063c0556885",
+    "run_url": "https://github.com/neontide-miner/neontide-axe/actions/runs/48139575840",
+    "run_number": 2,
+    "duration": "4m 52s",
+    "esp_idf": "v6.0.2",
+    "target": "esp32s3",
+    "application_version": "neontide-0.1.0-exp",
+    "artifact_name": "NeonTide-Axe-0.1.0-exp-application",
+    "artifact_id": "16203838430",
+    "artifact_archive_sha256": "af15d09a80b387793b15321f422cf633c2b5c6a80443338062dcd5eaa1d9cddf",
+    "artifact_contents": [
+      "esp-miner.bin",
+      "SHA256SUMS.txt",
+      "neontide-build-receipt.json"
+    ],
+    "embedded_trust_store_verification": "passed",
+    "source_target_version_and_packaging_validation": "passed",
+    "local_download_inspection": false,
+    "local_download_inspection_note": "The browser security policy blocked artifact downloading; CI output and upload success were observed, but the downloaded ZIP was not independently inspected locally."
   }
 }

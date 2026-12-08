@@ -5,10 +5,19 @@ the existing Bitaxe ESP-Miner source and its ESP-IDF build tools. GitHub does th
 compilation, so the Mac used to download the result does not need ESP-IDF, Docker,
 Node.js, or a compiler installed.
 
-**Status:** the patch has passed focused host checks. This GitHub build workflow
-has been prepared and checked locally, but no successful GitHub Actions firmware
-build or hardware performance improvement is claimed. The first intended device
-trial is a **Bitaxe Gamma 602 / BM1370** currently running AxeOS v2.15.4.
+**Status:** focused host checks and the full ESP-IDF firmware build have passed.
+[Build #2](https://github.com/neontide-miner/neontide-axe/actions/runs/48139575840)
+completed successfully on December 8, 2026, using build-kit commit
+`6db74ae180f9e6f328e7b4ef68071063c0556885`. It produced the ESP32-S3 application
+`esp-miner.bin`, version `neontide-0.1.0-exp`, with its checksum and build receipt.
+Hardware operation and performance improvement have not yet been demonstrated.
+The first intended device trial is a **Bitaxe Gamma 602 / BM1370** currently
+running AxeOS v2.15.4.
+
+**Download the built candidate:** open
+[the successful run's Artifacts section](https://github.com/neontide-miner/neontide-axe/actions/runs/48139575840#artifacts),
+then select **NeonTide-Axe-0.1.0-exp-application**. GitHub may require sign-in.
+You do not need to build again to try this candidate.
 
 ## Build it on GitHub
 
@@ -102,7 +111,7 @@ This is an experimental adaptation to the pinned source; it is not a claim of
 upstream acceptance. Frequency, voltage, thermal controls, and payout behavior
 are unchanged by this patch. There is no predictive-mining claim.
 
-`VERIFICATION.json` describes the existing host checks. The workflow
+`VERIFICATION.json` records the host checks and successful firmware build. The workflow
 does not repeat the entire host suite: it performs the needed full firmware build
 and reuses upstream's certificate-bundle verification.
 
