@@ -63,7 +63,7 @@ jobs:
         with:
           name: NeonTide-Axe-0.1.0-exp-application
           path: |
-            kit/artifacts/NeonTide-Axe-0.1.0-exp.bin
+            kit/artifacts/esp-miner.bin
             kit/artifacts/SHA256SUMS.txt
             kit/artifacts/neontide-build-receipt.json
           if-no-files-found: error
