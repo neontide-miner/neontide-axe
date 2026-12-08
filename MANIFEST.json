@@ -1,0 +1,114 @@
+{
+  "base_commit": "d212a0f948cb3ffd90c7ca9572e9b2cf2d865d80",
+  "patch_sha256": "e2c092b7680f0763ff1b64f01e2bba30dd3426053b6e9da229f62309578dab01",
+  "files": {
+    "components/stratum/CMakeLists.txt": {
+      "before_sha256": "7c61d6e7819acc77d2e410435e1078e537a78e52034fd62e9b6c8a9eaad30853",
+      "after_sha256": "26f034f34ae7859a4a29e764fcce2b0ed7ed6388b5150365ad71b7e62844fd78"
+    },
+    "components/stratum/block_target.c": {
+      "before_sha256": null,
+      "after_sha256": "6832fe047c54af3d9295fb0162f40ef6e8f5f4e0fd1da8860c8fa54056a8afb5"
+    },
+    "components/stratum/include/block_target.h": {
+      "before_sha256": null,
+      "after_sha256": "2d53e9c31837c8615ca3dbe733bcd1448b1f4156e4dd060fd3728dd3b15804b4"
+    },
+    "components/stratum/include/mining.h": {
+      "before_sha256": "65f5d73d93205938617bc938a0e0fd3fa2b9868a7f1bcd9a5218f8e0c9034579",
+      "after_sha256": "6d6b4f30749bf8a918bd6620c98d78ad3dcdcadc6a5b6c8d378a46d64e9787e3"
+    },
+    "components/stratum/include/stratum_api.h": {
+      "before_sha256": "66a95bbce62b7e18f3e05ce46c734888dfa93f92b5464c9e66b7d4f165d3d11e",
+      "after_sha256": "42ded2bccb128a3e71805a4df71aca1f1c6141272ca799aaa1bd522e510f435c"
+    },
+    "components/stratum/mining.c": {
+      "before_sha256": "88a4471578698f20013cd6815a45fc73ee729a0720170274288b8314d52af2f1",
+      "after_sha256": "c978215ef11918e5b857caf7c4610b05f214ba7b9f4a661654026550fefbe0f2"
+    },
+    "components/stratum/stratum_api.c": {
+      "before_sha256": "cc6ef6883c7bcb7fa06205318de941341297854dd2a0859eb7765ef5bb1b803a",
+      "after_sha256": "d38c5bc03358839b7c77c9503b3e12a352fdbf795b0eec7b29a42121335bd2df"
+    },
+    "components/stratum/test/test_mining.c": {
+      "before_sha256": "44da56d642183ddccf35000a7bb49f3fd18a5acdbd49d80dc52ee6e59ae5f9e8",
+      "after_sha256": "c3852fa5237c8f7f5235648f3c4c4333062fcd0cc165c7d1e5bb1ba7e837dd1e"
+    },
+    "main/CMakeLists.txt": {
+      "before_sha256": "d04d513aba4b7c3d511bc913d468ed3928f9c6e5218d5977b935fe3211461d50",
+      "after_sha256": "abadc6c7ae32adb44631a7cb12421033cf767de1df3b12032613473efb0c0261"
+    },
+    "main/global_state.h": {
+      "before_sha256": "3539095ee4fad88cd0c043a3462d257b626b901d7f097c63f0cc95962e00b4f6",
+      "after_sha256": "9840c39d7799f44d3e5be86d86265934dc6f8bbc7759764cbd2faadc8726342f"
+    },
+    "main/main.c": {
+      "before_sha256": "9bf5379f1c6719b637a094a9373d991a422939ffcd832e4793a800d1856f0829",
+      "after_sha256": "bbf19ce6c87e0a5c782790a060e394ec8d5bea649a9254a408e8254c5a8b7690"
+    },
+    "main/system.c": {
+      "before_sha256": "cfc6e1a2f5a5745a6fac3eb29487bcbfb64f9cf1d0acb58df15b7992cb15c6fd",
+      "after_sha256": "7d81372930e9418a6bc4e81b5764c0c25aa617d3895a5b37bd68483148a38cf1"
+    },
+    "main/tasks/asic_result_task.c": {
+      "before_sha256": "e5e784bd865fd52a7bc2b77a84cb33011bf5813d2c928f926f9ddbe557604114",
+      "after_sha256": "6cd8fd4513b1f36f9c0d527bd14729a0ced7020a55f44d8956f4cf8a03946aa1"
+    },
+    "main/tasks/create_jobs_task.c": {
+      "before_sha256": "0d1bcc0107fe487450349840e0220f0db158e56576624c800eb49e6463145548",
+      "after_sha256": "7d903edb53b74d77848ce4af7bb7e0eead62a4762d8a0e9fc2eb9c43f1483aae"
+    },
+    "main/tasks/protocol_coordinator.c": {
+      "before_sha256": "4d2b8d915c0dd0e8c087a703247c5f15bed6c27e9e81d244c276d5651dba375c",
+      "after_sha256": "5af84a745660c6807a9c5f7f7a84b70109674ec184f329e22941f5b1faf8dfc3"
+    },
+    "main/tasks/stratum_tx_task.c": {
+      "before_sha256": null,
+      "after_sha256": "7e4d31b2cfca228ed02bce501042da82d8adb92b358ed83994a3a3d7fe63eeb2"
+    },
+    "main/tasks/stratum_tx_task.h": {
+      "before_sha256": null,
+      "after_sha256": "978d26a5acf5021c3d1fb43af7a61f578b2203cfa48d4eb47952d62a2a827a31"
+    },
+    "main/tasks/stratum_v1_task.c": {
+      "before_sha256": "d2111efa4eeb45dec8e4600803702ed394f630763221b2ce1eecabdc5a912f24",
+      "after_sha256": "0013067e7aed858b9c2851ce4b9d99e7ca6a51d31b8a773f005b6cc3a67fd65f"
+    },
+    "main/tasks/stratum_v1_task.h": {
+      "before_sha256": "b1fd561f315d6969dd0d779ca6f4c448109bf272b0d9cda222f3ffd9103f59e2",
+      "after_sha256": "36fcf8de356ac7a8d9e3c86a80292d0476750d11fd2fec61b37123c8df01ebeb"
+    },
+    "tools/NEONTIDE-BUILD.md": {
+      "before_sha256": null,
+      "after_sha256": "0f0628b53bb86c11a30919379d30130a07e9498d766fd6fd40eb892877c95405"
+    },
+    "tools/neontide-build.command": {
+      "before_sha256": null,
+      "after_sha256": "8684984beceb64562ca94aa298633285a34e28b09dde06742d8d308d0487f0a1"
+    },
+    "tools/neontide-tests/test_block_target.py": {
+      "before_sha256": null,
+      "after_sha256": "83df28b5a15ea8e71577aa46dc2771d2821bbaebd9aac4c3adfbd13cca16e216"
+    },
+    "tools/neontide-tests/test_build_launcher.py": {
+      "before_sha256": null,
+      "after_sha256": "ba1da4e9d43755069c21b5bf3bc3f511a8dbbe5905e4e3a3efaf1102f100219f"
+    },
+    "tools/neontide-tests/test_midstates.py": {
+      "before_sha256": null,
+      "after_sha256": "cf02a621ad0b8b37355f396111d6d253e86777f9bc418eb4fa01038d1cb53b0b"
+    },
+    "tools/neontide-tests/test_result_integration.py": {
+      "before_sha256": null,
+      "after_sha256": "af4aa7d45161f475f2305ed295cd4dc40039b6698fe80290f995aeb3653f284d"
+    },
+    "tools/neontide-tests/test_tx_queue.py": {
+      "before_sha256": null,
+      "after_sha256": "a4151683e99be56af524f9a4c60b844af46676d790d0ea1c59583d8e1f0b13e4"
+    },
+    "tools/neontide-tests/test_v1_session.py": {
+      "before_sha256": null,
+      "after_sha256": "c9dc60c3206ec54b4a83c0796db378521dcc3caedcadece6536d293dbf6335a6"
+    }
+  }
+}

@@ -1,0 +1,2653 @@
+diff --git a/components/stratum/CMakeLists.txt b/components/stratum/CMakeLists.txt
+--- a/components/stratum/CMakeLists.txt
++++ b/components/stratum/CMakeLists.txt
+@@ -2,6 +2,7 @@
+ SRCS
+     "utils.c"
+     "mining.c"
++    "block_target.c"
+     "stratum_api.c"
+     "stratum_socket.c"
+     "coinbase_decoder.c"
+diff --git a/components/stratum/block_target.c b/components/stratum/block_target.c
+new file mode 100644
+--- /dev/null
++++ b/components/stratum/block_target.c
+@@ -0,0 +1,25 @@
++#include "block_target.h"
++
++bool hash_meets_compact_target(const uint8_t hash[32], uint32_t compact)
++{
++    unsigned size = compact >> 24;
++    uint32_t word = compact & 0x007fffffU;
++    if (size <= 3) {
++        word >>= 8 * (3 - size);
++    }
++    if (word == 0 || (compact & 0x00800000U) || size > 34 ||
++        (word > 0xffU && size > 33) || (word > 0xffffU && size > 32)) {
++        return false;
++    }
++
++    uint8_t target[32] = {0};
++    unsigned offset = size <= 3 ? 0 : size - 3;
++    for (unsigned i = 0; i < 3 && offset + i < 32; ++i) {
++        target[offset + i] = (uint8_t)(word >> (8 * i));
++    }
++    for (int i = 31; i >= 0; --i) {
++        if (hash[i] < target[i]) return true;
++        if (hash[i] > target[i]) return false;
++    }
++    return true; // Exact target equality is a valid proof of work.
++}
+diff --git a/components/stratum/include/block_target.h b/components/stratum/include/block_target.h
+new file mode 100644
+--- /dev/null
++++ b/components/stratum/include/block_target.h
+@@ -0,0 +1,11 @@
++#ifndef BLOCK_TARGET_H_
++#define BLOCK_TARGET_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++// SHA-256d digest in Bitcoin's internal (little-endian integer) byte order.
++// This identifies a candidate; the pool/node still validates the full block.
++bool hash_meets_compact_target(const uint8_t hash[32], uint32_t compact);
++
++#endif
+diff --git a/components/stratum/include/mining.h b/components/stratum/include/mining.h
+--- a/components/stratum/include/mining.h
++++ b/components/stratum/include/mining.h
+@@ -2,6 +2,7 @@
+ #define MINING_H_
+ 
+ #include <stdint.h>
++#include <stdbool.h>
+ 
+ typedef struct mining_notify mining_notify;
+ 
+@@ -14,6 +15,10 @@
+     uint32_t ntime;
+     uint32_t target; // aka difficulty, aka nbits
+     uint32_t starting_nonce;
++
++    // Stratum V1 connection that supplied the work; zero denotes other paths.
++    uint64_t v1_session_epoch;
++    uint16_t v1_pool_index;
+ 
+     uint8_t num_midstates;
+     uint8_t midstate[32];
+@@ -40,15 +45,24 @@
+ 
+ void construct_bm_job(mining_notify *params, const uint8_t merkle_root[32], const uint32_t version_mask, const double difficulty, bm_job* new_job);
+ 
++// Header-mode ASICs (currently enabled only for BM1370 by the caller) build
++// their own midstates. Keep the legacy entry point above for other ASICs/tests.
++void construct_bm_job_with_midstates(mining_notify *params, const uint8_t merkle_root[32],
++                                     uint32_t version_mask, double difficulty,
++                                     bm_job *new_job, bool include_midstates);
++void prepare_bm_job_midstates(bm_job *job, uint32_t version_mask, bool include_midstates);
++
+ // Convert a 256-bit value (block hash or pool target, little-endian) to
+ // difficulty (pdiff = truediffone / value). Shared by SV1 (test_nonce_value)
+ // and SV2 (target). Returns a double to preserve fractional difficulty.
+ double hash_to_pdiff(const uint8_t hash[32]);
+ 
+ double test_nonce_value(const bm_job *job, const uint32_t nonce, const uint32_t rolled_version);
++void hash_bm_job(const bm_job *job, uint32_t nonce, uint32_t rolled_version,
++                 uint8_t hash_result[32]);
+ 
+ void extranonce_2_generate(uint64_t extranonce_2, uint32_t length, char dest[static length * 2 + 1]);
+ 
+ uint32_t increment_bitmask(const uint32_t value, const uint32_t mask);
+ 
+-#endif /* MINING_H_ */
+\ No newline at end of file
++#endif /* MINING_H_ */
+diff --git a/components/stratum/include/stratum_api.h b/components/stratum/include/stratum_api.h
+--- a/components/stratum/include/stratum_api.h
++++ b/components/stratum/include/stratum_api.h
+@@ -49,6 +49,9 @@
+     uint32_t target;
+     uint32_t ntime;
+     bool clean_jobs;
++    // Immutable origin of V1 work. Zero denotes non-network/self-test work.
++    uint64_t v1_session_epoch;
++    uint16_t v1_pool_index;
+ } mining_notify;
+ 
+ typedef struct StratumApiV1Message
+diff --git a/components/stratum/mining.c b/components/stratum/mining.c
+--- a/components/stratum/mining.c
++++ b/components/stratum/mining.c
+@@ -67,11 +67,20 @@
+ // take a mining_notify struct with ascii hex strings and convert it to a bm_job struct
+ void construct_bm_job(mining_notify *params, const uint8_t merkle_root[32], const uint32_t version_mask, const double difficulty, bm_job *new_job)
+ {
++    construct_bm_job_with_midstates(params, merkle_root, version_mask, difficulty, new_job, true);
++}
++
++void construct_bm_job_with_midstates(mining_notify *params, const uint8_t merkle_root[32],
++                                     uint32_t version_mask, double difficulty,
++                                     bm_job *new_job, bool include_midstates)
++{
+     new_job->version = params->version;
+     new_job->target = params->target;
+     new_job->ntime = params->ntime;
+     new_job->starting_nonce = 0;
+     new_job->pool_diff = difficulty;
++    new_job->v1_session_epoch = params->v1_session_epoch;
++    new_job->v1_pool_index = params->v1_pool_index;
+     reverse_32bit_words(merkle_root, new_job->merkle_root);
+ 
+     uint8_t prev_block_hash[32];
+@@ -79,39 +88,60 @@
+     reverse_endianness_per_word(prev_block_hash);
+     reverse_32bit_words(prev_block_hash, new_job->prev_block_hash);
+ 
++    prepare_bm_job_midstates(new_job, version_mask, include_midstates);
++}
++
++void prepare_bm_job_midstates(bm_job *job, uint32_t version_mask, bool include_midstates)
++{
++    // No uninitialized optional fields in the copied/stored job. BM1370 sends
++    // the header fields and a literal num_midstates=1, never these CPU values.
++    memset(job->midstate, 0, sizeof(job->midstate));
++    memset(job->midstate1, 0, sizeof(job->midstate1));
++    memset(job->midstate2, 0, sizeof(job->midstate2));
++    memset(job->midstate3, 0, sizeof(job->midstate3));
++    job->num_midstates = 0;
++    if (!include_midstates) {
++        return;
++    }
++
++    uint8_t prev_block_hash[32];
++    uint8_t merkle_root[32];
++    reverse_32bit_words(job->prev_block_hash, prev_block_hash);
++    reverse_32bit_words(job->merkle_root, merkle_root);
++
+     // make the midstate hash
+     uint8_t midstate_data[64];
+ 
+     // copy 64 bytes header data into midstate (and deal with endianess)
+-    memcpy(midstate_data, &new_job->version, 4);      // copy version
++    memcpy(midstate_data, &job->version, 4);          // copy version
+     memcpy(midstate_data + 4, prev_block_hash, 32);   // copy prev_block_hash
+     memcpy(midstate_data + 36, merkle_root, 28);      // copy merkle_root
+ 
+     uint8_t midstate[32];
+     midstate_sha256_bin(midstate_data, 64, midstate); // make the midstate hash
+-    reverse_32bit_words(midstate, new_job->midstate); // reverse the midstate words for the BM job packet
++    reverse_32bit_words(midstate, job->midstate);     // reverse the midstate words for the BM job packet
+ 
+     if (version_mask != 0)
+     {
+-        uint32_t rolled_version = increment_bitmask(new_job->version, version_mask);
++        uint32_t rolled_version = increment_bitmask(job->version, version_mask);
+         memcpy(midstate_data, &rolled_version, 4);
+         midstate_sha256_bin(midstate_data, 64, midstate);
+-        reverse_32bit_words(midstate, new_job->midstate1);
++        reverse_32bit_words(midstate, job->midstate1);
+ 
+         rolled_version = increment_bitmask(rolled_version, version_mask);
+         memcpy(midstate_data, &rolled_version, 4);
+         midstate_sha256_bin(midstate_data, 64, midstate);
+-        reverse_32bit_words(midstate, new_job->midstate2);
++        reverse_32bit_words(midstate, job->midstate2);
+ 
+         rolled_version = increment_bitmask(rolled_version, version_mask);
+         memcpy(midstate_data, &rolled_version, 4);
+         midstate_sha256_bin(midstate_data, 64, midstate);
+-        reverse_32bit_words(midstate, new_job->midstate3);
+-        new_job->num_midstates = 4;
++        reverse_32bit_words(midstate, job->midstate3);
++        job->num_midstates = 4;
+     }
+     else
+     {
+-        new_job->num_midstates = 1;
++        job->num_midstates = 1;
+     }
+ }
+ 
+@@ -139,7 +169,8 @@
+ 
+ ///////cgminer nonce testing
+ /* testing a nonce and return the diff - 0 means invalid */
+-double test_nonce_value(const bm_job *job, const uint32_t nonce, const uint32_t rolled_version)
++void hash_bm_job(const bm_job *job, uint32_t nonce, uint32_t rolled_version,
++                 uint8_t hash_result[32])
+ {
+     uint8_t header[80];
+ 
+@@ -157,9 +188,13 @@
+     memcpy(header + 72, &job->target, 4);
+     memcpy(header + 76, &nonce, 4);
+ 
++    double_sha256_bin(header, 80, hash_result);
++}
++
++double test_nonce_value(const bm_job *job, const uint32_t nonce, const uint32_t rolled_version)
++{
+     uint8_t hash_result[32];
+-    double_sha256_bin(header, 80, hash_result);
+-
++    hash_bm_job(job, nonce, rolled_version, hash_result);
+     return hash_to_pdiff(hash_result);
+ }
+ 
+diff --git a/components/stratum/stratum_api.c b/components/stratum/stratum_api.c
+--- a/components/stratum/stratum_api.c
++++ b/components/stratum/stratum_api.c
+@@ -20,6 +20,7 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdbool.h>
++#include <errno.h>
+ 
+ #define TRANSPORT_TIMEOUT_MS 5000
+ #define BUFFER_SIZE 1024
+@@ -30,6 +31,36 @@
+ static size_t json_rpc_buffer_size = 0;
+ 
+ static RequestTiming *request_timings = NULL;
++
++// A successful write must include the complete newline-delimited message.
++// Keep the original five-second total budget even if a transport makes a
++// series of short writes. Callers serialize active-connection writes.
++static int stratum_v1_write_all(esp_transport_handle_t transport, const char *message,
++                                 size_t length)
++{
++    if (!transport || !message || length == 0) {
++        errno = EINVAL;
++        return -1;
++    }
++    int64_t deadline_us = esp_timer_get_time() + (int64_t)TRANSPORT_TIMEOUT_MS * 1000;
++    size_t sent = 0;
++    while (sent < length) {
++        int64_t remaining_us = deadline_us - esp_timer_get_time();
++        if (remaining_us <= 0) {
++            errno = ETIMEDOUT;
++            return -1;
++        }
++        int timeout_ms = (int)((remaining_us + 999) / 1000);
++        int count = esp_transport_write(transport, message + sent,
++                                        (int)(length - sent), timeout_ms);
++        if (count <= 0 || (size_t)count > length - sent) {
++            if (count == 0) errno = EIO;
++            return -1;
++        }
++        sent += (size_t)count;
++    }
++    return (int)sent;
++}
+ 
+ static RequestTiming* get_request_timing(int request_id) {
+     if (request_id < 0) return NULL;
+@@ -657,7 +688,7 @@
+         send_uid, model, version);
+     debug_stratum_tx(subscribe_msg);
+ 
+-    return esp_transport_write(transport, subscribe_msg, strlen(subscribe_msg), TRANSPORT_TIMEOUT_MS);
++    return stratum_v1_write_all(transport, subscribe_msg, strlen(subscribe_msg));
+ }
+ 
+ int STRATUM_V1_suggest_difficulty(esp_transport_handle_t transport, int send_uid, uint32_t difficulty)
+@@ -668,7 +699,7 @@
+         send_uid, difficulty);
+     debug_stratum_tx(difficulty_msg);
+ 
+-    return esp_transport_write(transport, difficulty_msg, strlen(difficulty_msg), TRANSPORT_TIMEOUT_MS);
++    return stratum_v1_write_all(transport, difficulty_msg, strlen(difficulty_msg));
+ }
+ 
+ int STRATUM_V1_extranonce_subscribe(esp_transport_handle_t transport, int send_uid)
+@@ -679,7 +710,7 @@
+         send_uid);
+     debug_stratum_tx(extranonce_msg);
+ 
+-    return esp_transport_write(transport, extranonce_msg, strlen(extranonce_msg), TRANSPORT_TIMEOUT_MS);
++    return stratum_v1_write_all(transport, extranonce_msg, strlen(extranonce_msg));
+ }
+ 
+ int STRATUM_V1_authorize(esp_transport_handle_t transport, int send_uid, const char * username, const char * pass)
+@@ -690,7 +721,7 @@
+         send_uid, username, pass);
+     debug_stratum_tx(authorize_msg);
+ 
+-    return esp_transport_write(transport, authorize_msg, strlen(authorize_msg), TRANSPORT_TIMEOUT_MS);
++    return stratum_v1_write_all(transport, authorize_msg, strlen(authorize_msg));
+ }
+ 
+ int STRATUM_V1_pong(esp_transport_handle_t transport, int message_id)
+@@ -701,7 +732,7 @@
+         message_id);
+     debug_stratum_tx(pong_msg);
+     
+-    return esp_transport_write(transport, pong_msg, strlen(pong_msg), TRANSPORT_TIMEOUT_MS);
++    return stratum_v1_write_all(transport, pong_msg, strlen(pong_msg));
+ }
+ 
+ int STRATUM_V1_send_version(esp_transport_handle_t transport, int message_id)
+@@ -714,7 +745,7 @@
+         message_id, version);
+     debug_stratum_tx(version_msg);
+     
+-    return esp_transport_write(transport, version_msg, strlen(version_msg), TRANSPORT_TIMEOUT_MS);
++    return stratum_v1_write_all(transport, version_msg, strlen(version_msg));
+ }
+ 
+ /// @param transport Transport to write to
+@@ -730,12 +761,22 @@
+                             const char * extranonce_2, const uint32_t ntime,
+                             const uint32_t nonce, const uint32_t version_bits, uint64_t *out_sent_time_us)
+ {
++    if (out_sent_time_us) *out_sent_time_us = 0;
++    if (!username || !job_id || !extranonce_2) {
++        errno = EINVAL;
++        return -1;
++    }
+     char submit_msg[BUFFER_SIZE];
+-    snprintf(submit_msg, sizeof(submit_msg),
+-        "{\"id\":%d,\"method\":\"mining.submit\",\"params\":[\"%s\",\"%s\",\"%s\",\"%08lx\",\"%08lx\",\"%08lx\"]}\n",
++    int length = snprintf(submit_msg, sizeof(submit_msg),
++        "{\"id\":%d,\"method\":\"mining.submit\",\"params\":[\"%s\",\"%s\",\"%s\",\"%08" PRIx32 "\",\"%08" PRIx32 "\",\"%08" PRIx32 "\"]}\n",
+         send_uid, username, job_id, extranonce_2, ntime, nonce, version_bits);
+ 
+-    int ret = esp_transport_write(transport, submit_msg, strlen(submit_msg), TRANSPORT_TIMEOUT_MS);
++    if (length < 0 || (size_t)length >= sizeof(submit_msg)) {
++        errno = EMSGSIZE;
++        return -1;
++    }
++    int ret = stratum_v1_write_all(transport, submit_msg, (size_t)length);
++    if (ret < 0) return ret;
+ 
+     uint64_t now = esp_timer_get_time();
+     if (out_sent_time_us) {
+@@ -757,5 +798,5 @@
+         send_uid);
+     debug_stratum_tx(configure_msg);
+ 
+-    return esp_transport_write(transport, configure_msg, strlen(configure_msg), TRANSPORT_TIMEOUT_MS);
+-}
++    return stratum_v1_write_all(transport, configure_msg, strlen(configure_msg));
++}
+diff --git a/components/stratum/test/test_mining.c b/components/stratum/test/test_mining.c
+--- a/components/stratum/test/test_mining.c
++++ b/components/stratum/test/test_mining.c
+@@ -87,7 +87,7 @@
+ // Values calculated from esp-miner/components/stratum/test/verifiers/bm1397.py
+ TEST_CASE("Validate bm job construction", "[mining]")
+ {
+-    mining_notify notify_message;
++    mining_notify notify_message = {0};
+     notify_message.prev_block_hash = "bf44fd3513dc7b837d60e5c628b572b448d204a8000007490000000000000000";
+     notify_message.version = 0x20000004;
+     notify_message.target = 0x1705dd01;
+@@ -173,7 +173,7 @@
+ 
+ TEST_CASE("Test nonce diff checking", "[mining test_nonce][not-on-qemu]")
+ {
+-    mining_notify notify_message;
++    mining_notify notify_message = {0};
+     notify_message.prev_block_hash = "d02b10fc0d4711eae1a805af50a8a83312a2215e00017f2b0000000000000000";
+     notify_message.version = 0x20000004;
+     notify_message.target = 0x1705ae3a;
+@@ -192,7 +192,7 @@
+ 
+ TEST_CASE("Test nonce diff checking 2", "[mining test_nonce][not-on-qemu]")
+ {
+-    mining_notify notify_message;
++    mining_notify notify_message = {0};
+     notify_message.prev_block_hash = "0c859545a3498373a57452fac22eb7113df2a465000543520000000000000000";
+     notify_message.version = 0x20000004;
+     notify_message.target = 0x1705ae3a;
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -43,6 +43,7 @@
+     "./tasks/protocol_coordinator.c"
+     "./tasks/create_jobs_task.c"
+     "./tasks/asic_result_task.c"
++    "./tasks/stratum_tx_task.c"
+     "./tasks/power_management_task.c"
+     "./tasks/statistics_task.c"
+     "./tasks/scoreboard.c"
+diff --git a/main/global_state.h b/main/global_state.h
+--- a/main/global_state.h
++++ b/main/global_state.h
+@@ -186,6 +186,12 @@
+ 
+     esp_transport_handle_t transport;
+     portMUX_TYPE stratum_mux;
++    // V1 writes and connection teardown share this lifetime mutex. Never hold
++    // valid_jobs_lock while acquiring it, and never hold it for socket reads.
++    pthread_mutex_t stratum_tx_lock;
++    uint64_t v1_session_epoch;
++    uint16_t v1_session_pool_index;
++    bool v1_session_ready;
+     
+     // A message ID that must be unique per request that expects a response.
+     // For requests not expecting a response (called notifications), this is null.
+diff --git a/main/main.c b/main/main.c
+--- a/main/main.c
++++ b/main/main.c
+@@ -7,6 +7,7 @@
+ #include "cJSON.h"
+ 
+ #include "asic_result_task.h"
++#include "stratum_tx_task.h"
+ #include "create_jobs_task.h"
+ #include "hashrate_monitor_task.h"
+ #include "fan_controller_task.h"
+@@ -225,6 +226,9 @@
+             self_test_show_message(&GLOBAL_STATE, GLOBAL_STATE.SYSTEM_MODULE.asic_status);
+             system_init_ret = ESP_FAIL;
+         } else {
++            if (!GLOBAL_STATE.SELF_TEST_MODULE.is_active) {
++                stratum_tx_init(&GLOBAL_STATE);
++            }
+             if (xTaskCreate(create_jobs_task, "stratum miner", 8192, (void *) &GLOBAL_STATE, 20, NULL) != pdPASS) {
+                 ESP_LOGE(TAG, "Error creating stratum miner task");
+             }
+diff --git a/main/system.c b/main/system.c
+--- a/main/system.c
++++ b/main/system.c
+@@ -283,6 +283,10 @@
+ 
+     // Initialize mutexes
+     pthread_mutex_init(&GLOBAL_STATE->valid_jobs_lock, NULL);
++    pthread_mutex_init(&GLOBAL_STATE->stratum_tx_lock, NULL);
++    GLOBAL_STATE->v1_session_epoch = 0;
++    GLOBAL_STATE->v1_session_pool_index = 0;
++    GLOBAL_STATE->v1_session_ready = false;
+     GLOBAL_STATE->stratum_mux = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
+ 
+     // Allocate the job tracking tables here rather than in create_jobs_task().
+diff --git a/main/tasks/asic_result_task.c b/main/tasks/asic_result_task.c
+--- a/main/tasks/asic_result_task.c
++++ b/main/tasks/asic_result_task.c
+@@ -16,6 +16,8 @@
+ #include "freertos/task.h"
+ #include "scoreboard.h"
+ #include "self_test.h"
++#include "block_target.h"
++#include "stratum_tx_task.h"
+ 
+ static const char *TAG = "asic_result";
+ 
+@@ -65,8 +67,17 @@
+         active_job_snapshot.extranonce2 = active_job_snapshot.extranonce2 ? strdup(active_job_snapshot.extranonce2) : NULL;
+         pthread_mutex_unlock(&GLOBAL_STATE->valid_jobs_lock);
+         bm_job *active_job = &active_job_snapshot;
++        if (!active_job->jobid || !active_job->extranonce2) {
++            ESP_LOGE(TAG, "Cannot snapshot result strings; allocation or job metadata missing");
++            free(active_job->jobid);
++            free(active_job->extranonce2);
++            continue;
++        }
+         // check the nonce difficulty
+-        double nonce_diff = test_nonce_value(active_job, asic_result->nonce, asic_result->rolled_version);
++        uint8_t hash_result[32];
++        hash_bm_job(active_job, asic_result->nonce, asic_result->rolled_version, hash_result);
++        double nonce_diff = hash_to_pdiff(hash_result);
++        bool block_candidate = hash_meets_compact_target(hash_result, active_job->target);
+ 
+         if (GLOBAL_STATE->SELF_TEST_MODULE.is_active) {
+             self_test_record_nonce(GLOBAL_STATE, nonce_diff);
+@@ -76,9 +87,12 @@
+         }
+ 
+         uint32_t version_bits = asic_result->rolled_version ^ active_job->version;
+-        if (nonce_diff >= active_job->pool_diff)
++        if (block_candidate || nonce_diff >= active_job->pool_diff)
+         {
+-            if (GLOBAL_STATE->stratum_protocol == STRATUM_PROTOCOL_V2) {
++            if (active_job->v1_session_epoch != 0) {
++                stratum_tx_submit(GLOBAL_STATE, active_job, asic_result->nonce,
++                                  version_bits, asic_result->timestamp_us, block_candidate);
++            } else if (GLOBAL_STATE->stratum_protocol == STRATUM_PROTOCOL_V2) {
+                 // SV2: submit with binary protocol
+                 int ret;
+                 uint32_t sv2_job_id = (uint32_t)strtoul(active_job->jobid, NULL, 10);
+@@ -107,39 +121,9 @@
+                              ret, errno, strerror(errno));
+                 }
+             } else {
+-                // V1: submit with JSON-RPC
+-                uint16_t active_idx = GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback ? GLOBAL_STATE->SYSTEM_MODULE.secondary_pool_index : GLOBAL_STATE->SYSTEM_MODULE.primary_pool_index;
+-                char * user = GLOBAL_STATE->SYSTEM_MODULE.pools[active_idx].user;
+-
+-                taskENTER_CRITICAL(&GLOBAL_STATE->stratum_mux);
+-                esp_transport_handle_t transport = GLOBAL_STATE->transport;
+-                int uid = GLOBAL_STATE->send_uid++;
+-                taskEXIT_CRITICAL(&GLOBAL_STATE->stratum_mux);
+-
+-                if (transport == NULL) {
+-                    ESP_LOGW(TAG, "No stratum connection, dropping share (job 0x%02X)", job_id);
+-                } else {
+-                    uint64_t sent_time_us = 0;
+-                    int ret = STRATUM_V1_submit_share(
+-                        transport,
+-                        uid,
+-                        user,
+-                        active_job->jobid,
+-                        active_job->extranonce2,
+-                        active_job->ntime,
+-                        asic_result->nonce,
+-                        version_bits,
+-                        &sent_time_us);
+-
+-                    if (ret < 0) {
+-                        ESP_LOGW(TAG, "Unable to write share to socket (ret: %d, errno %d: %s)", ret, errno, strerror(errno));
+-                        // stratum_task recv loop will detect a broken connection on its next read and handle reconnection
+-                    }
+-
+-                    float process_time = (sent_time_us - asic_result->timestamp_us) / 1000.0f;
+-                    GLOBAL_STATE->SYSTEM_MODULE.process_time = process_time;
+-                    ESP_LOGI(TAG, "Processing time: %0.1f ms", process_time);
+-                }
++                // Epoch zero belongs to V2/self-test work. Do not redirect a
++                // delayed V2 result into a new V1 pool connection.
++                ESP_LOGW(TAG, "Discarding result without a current V1 job origin");
+             }
+         }
+ 
+diff --git a/main/tasks/create_jobs_task.c b/main/tasks/create_jobs_task.c
+--- a/main/tasks/create_jobs_task.c
++++ b/main/tasks/create_jobs_task.c
+@@ -211,7 +211,9 @@
+         return;
+     }
+ 
+-    construct_bm_job(notification, merkle_root, GLOBAL_STATE->version_mask, difficulty, next_job);
++    construct_bm_job_with_midstates(notification, merkle_root, GLOBAL_STATE->version_mask,
++                                    difficulty, next_job,
++                                    GLOBAL_STATE->DEVICE_CONFIG.family.asic.id != BM1370);
+ 
+     next_job->extranonce2 = strdup(extranonce_2_str);
+     next_job->jobid = strdup(notification->job_id);
+@@ -245,6 +247,8 @@
+     uint32_t version_mask = GLOBAL_STATE->version_mask;
+ 
+     next_job->version = sv2_job->version;
++    next_job->v1_session_epoch = 0;
++    next_job->v1_pool_index = 0;
+     next_job->target = sv2_job->nbits;
+     next_job->ntime = sv2_job->ntime;
+     next_job->starting_nonce = 0;
+@@ -255,37 +259,8 @@
+     reverse_32bit_words(sv2_job->merkle_root, next_job->merkle_root);
+     reverse_32bit_words(sv2_job->prev_hash, next_job->prev_block_hash);
+ 
+-    // Compute midstate(s) using the same logic as construct_bm_job.
+-    // Midstate covers bytes 0-63 of block header: version(4B) + prev_hash(32B) + merkle_root[0:28](28B).
+-    uint8_t midstate_data[64];
+-    uint32_t base_version = sv2_job->version;
+-    memcpy(midstate_data, &base_version, 4);
+-    memcpy(midstate_data + 4, sv2_job->prev_hash, 32);
+-    memcpy(midstate_data + 36, sv2_job->merkle_root, 28);
+-
+-    uint8_t midstate[32];
+-    midstate_sha256_bin(midstate_data, 64, midstate);
+-    reverse_32bit_words(midstate, next_job->midstate);
+-
+-    if (version_mask != 0) {
+-        uint32_t rolled_version = increment_bitmask(base_version, version_mask);
+-        memcpy(midstate_data, &rolled_version, 4);
+-        midstate_sha256_bin(midstate_data, 64, midstate);
+-        reverse_32bit_words(midstate, next_job->midstate1);
+-
+-        rolled_version = increment_bitmask(rolled_version, version_mask);
+-        memcpy(midstate_data, &rolled_version, 4);
+-        midstate_sha256_bin(midstate_data, 64, midstate);
+-        reverse_32bit_words(midstate, next_job->midstate2);
+-
+-        rolled_version = increment_bitmask(rolled_version, version_mask);
+-        memcpy(midstate_data, &rolled_version, 4);
+-        midstate_sha256_bin(midstate_data, 64, midstate);
+-        reverse_32bit_words(midstate, next_job->midstate3);
+-        next_job->num_midstates = 4;
+-    } else {
+-        next_job->num_midstates = 1;
+-    }
++    prepare_bm_job_midstates(next_job, version_mask,
++                             GLOBAL_STATE->DEVICE_CONFIG.family.asic.id != BM1370);
+ 
+     // SV2 job metadata
+     char jobid_str[16];
+@@ -306,7 +281,8 @@
+ }
+ 
+ // Extended channel work generation: compute coinbase hash from prefix+extranonce+suffix,
+-// then merkle root from merkle path, then midstates. extranonce_2 provides unique work.
++// then merkle root from merkle path, then optional CPU midstates.
++// extranonce_2 provides unique work.
+ static void generate_work_sv2_ext(GlobalState *GLOBAL_STATE, sv2_ext_job_t *ext_job,
+                                    double difficulty, uint64_t extranonce_2_counter)
+ {
+@@ -349,6 +325,8 @@
+ 
+     // Fill bm_job fields
+     next_job->version = ext_job->version;
++    next_job->v1_session_epoch = 0;
++    next_job->v1_pool_index = 0;
+     next_job->target = ext_job->nbits;
+     next_job->ntime = ext_job->ntime;  // no offset — extranonce provides uniqueness
+     next_job->starting_nonce = 0;
+@@ -358,36 +336,8 @@
+     reverse_32bit_words(merkle_root, next_job->merkle_root);
+     reverse_32bit_words(ext_job->prev_hash, next_job->prev_block_hash);
+ 
+-    // Compute midstate(s)
+-    uint8_t midstate_data[64];
+-    uint32_t base_version = ext_job->version;
+-    memcpy(midstate_data, &base_version, 4);
+-    memcpy(midstate_data + 4, ext_job->prev_hash, 32);
+-    memcpy(midstate_data + 36, merkle_root, 28);
+-
+-    uint8_t midstate[32];
+-    midstate_sha256_bin(midstate_data, 64, midstate);
+-    reverse_32bit_words(midstate, next_job->midstate);
+-
+-    if (version_mask != 0) {
+-        uint32_t rolled_version = increment_bitmask(base_version, version_mask);
+-        memcpy(midstate_data, &rolled_version, 4);
+-        midstate_sha256_bin(midstate_data, 64, midstate);
+-        reverse_32bit_words(midstate, next_job->midstate1);
+-
+-        rolled_version = increment_bitmask(rolled_version, version_mask);
+-        memcpy(midstate_data, &rolled_version, 4);
+-        midstate_sha256_bin(midstate_data, 64, midstate);
+-        reverse_32bit_words(midstate, next_job->midstate2);
+-
+-        rolled_version = increment_bitmask(rolled_version, version_mask);
+-        memcpy(midstate_data, &rolled_version, 4);
+-        midstate_sha256_bin(midstate_data, 64, midstate);
+-        reverse_32bit_words(midstate, next_job->midstate3);
+-        next_job->num_midstates = 4;
+-    } else {
+-        next_job->num_midstates = 1;
+-    }
++    prepare_bm_job_midstates(next_job, version_mask,
++                             GLOBAL_STATE->DEVICE_CONFIG.family.asic.id != BM1370);
+ 
+     // Job metadata
+     char jobid_str[16];
+diff --git a/main/tasks/protocol_coordinator.c b/main/tasks/protocol_coordinator.c
+--- a/main/tasks/protocol_coordinator.c
++++ b/main/tasks/protocol_coordinator.c
+@@ -175,9 +175,7 @@
+     s_v1_should_shutdown = true;
+ 
+     // Close transport to unblock V1's blocked recv()
+-    if (gs->transport) {
+-        esp_transport_close(gs->transport);
+-    }
++    stratum_v1_interrupt_connection(gs);
+ 
+     coordinator_event_t evt;
+     for (int i = 0; i < 100; i++) {
+diff --git a/main/tasks/stratum_tx_task.c b/main/tasks/stratum_tx_task.c
+new file mode 100644
+--- /dev/null
++++ b/main/tasks/stratum_tx_task.c
+@@ -0,0 +1,202 @@
++/* V1 TX backport, architecture informed by ESP-Miner PR #2087 (mutatrum).
++ * Adapted to v2.15.4's heap-owned jobs. ESP-Miner GPL-3.0 license applies. */
++#include "stratum_tx_task.h"
++#include <inttypes.h>
++#include <stdlib.h>
++#include <string.h>
++#include "esp_log.h"
++#include "esp_timer.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/queue.h"
++#include "freertos/task.h"
++#include "global_state.h"
++#include "mining.h"
++#include "stratum_v1_task.h"
++
++#define SHARE_TX_QUEUE_LENGTH 16
++static const char *TAG = "neontide_tx";
++typedef struct {
++    uint64_t epoch;
++    uint16_t pool_index;
++    char *job_id;
++    char *extranonce2;
++    uint32_t ntime, nonce, version_bits;
++    uint64_t received_us;
++    bool block_candidate;
++} share_tx_item;
++typedef struct {
++    uint32_t queued, sent, full, stale, failed, direct_blocks, synchronous;
++    uint32_t max_age_ms, high_water;
++} share_tx_stats;
++static QueueHandle_t tx_queue;
++static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
++static share_tx_stats stats;
++static unsigned priority_waiters;
++
++static void release_item(share_tx_item *item)
++{
++    free(item->job_id);
++    free(item->extranonce2);
++    item->job_id = NULL;
++    item->extranonce2 = NULL;
++}
++
++static void dispatch_item(GlobalState *state, const share_tx_item *item)
++{
++    uint64_t sent_us = 0;
++    // Some pools send the first notify before the authorize response. Keep
++    // that legitimate result while the same session completes its handshake.
++    // Wait in the TX worker (or exceptional synchronous fallback), never while
++    // holding the transport mutex or on the ordinary ASIC result path.
++    int64_t ready_deadline_us = esp_timer_get_time() + 5000000;
++    int ret;
++    for (;;) {
++        ret = stratum_v1_dispatch_share(state, item->epoch, item->pool_index,
++            item->job_id, item->extranonce2, item->ntime, item->nonce,
++            item->version_bits, &sent_us);
++        if (ret != STRATUM_V1_TX_NOT_READY) break;
++        if (esp_timer_get_time() >= ready_deadline_us) {
++            ESP_LOGW(TAG, "V1 authorization wait timed out before share submission");
++            ret = STRATUM_V1_TX_FAILED;
++            break;
++        }
++        vTaskDelay(pdMS_TO_TICKS(10));
++    }
++    uint64_t age_ms = sent_us >= item->received_us ? (sent_us - item->received_us) / 1000 : 0;
++    taskENTER_CRITICAL(&stats_lock);
++    if (ret == STRATUM_V1_TX_STALE) stats.stale++;
++    else if (ret <= 0) stats.failed++;
++    else {
++        stats.sent++;
++        if (age_ms > stats.max_age_ms)
++            stats.max_age_ms = age_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)age_ms;
++    }
++    taskEXIT_CRITICAL(&stats_lock);
++    if (ret > 0 && sent_us >= item->received_us)
++        state->SYSTEM_MODULE.process_time = (sent_us - item->received_us) / 1000.0f;
++    if (item->block_candidate) {
++        // Successful write is not acknowledgement or an accepted block.
++        ESP_LOGW(TAG, "BLOCK CANDIDATE direct send result=%d (pool acceptance pending)", ret);
++    } else if (ret <= 0) {
++        ESP_LOGW(TAG, "Share send %s (result=%d)",
++            ret == STRATUM_V1_TX_STALE ? "skipped: expired session" : "failed", ret);
++    }
++}
++
++static void stratum_tx_task(void *arg)
++{
++    GlobalState *state = arg;
++    int64_t next_report_us = esp_timer_get_time() + 60000000;
++    for (;;) {
++        share_tx_item item;
++        if (xQueueReceive(tx_queue, &item, pdMS_TO_TICKS(1000)) == pdTRUE) {
++            // Give direct block submissions precedence over ordinary backlog.
++            // An in-flight write keeps its existing bounded timeout.
++            for (;;) {
++                taskENTER_CRITICAL(&stats_lock);
++                bool priority = priority_waiters != 0;
++                taskEXIT_CRITICAL(&stats_lock);
++                if (!priority) break;
++                vTaskDelay(pdMS_TO_TICKS(1));
++            }
++            dispatch_item(state, &item);
++            release_item(&item);
++        }
++        int64_t now = esp_timer_get_time();
++        if (now >= next_report_us) {
++            taskENTER_CRITICAL(&stats_lock);
++            share_tx_stats copy = stats;
++            taskEXIT_CRITICAL(&stats_lock);
++            ESP_LOGI(TAG, "queued=%" PRIu32 " sent=%" PRIu32 " full=%" PRIu32
++                " stale=%" PRIu32 " failed=%" PRIu32 " blocks=%" PRIu32
++                " sync=%" PRIu32 " high_water=%" PRIu32 " max_age_ms=%" PRIu32,
++                copy.queued, copy.sent, copy.full, copy.stale, copy.failed,
++                copy.direct_blocks, copy.synchronous, copy.high_water, copy.max_age_ms);
++            next_report_us = now + 60000000;
++        }
++    }
++}
++
++bool stratum_tx_init(GlobalState *state)
++{
++    if (tx_queue != NULL) return true;
++    tx_queue = xQueueCreate(SHARE_TX_QUEUE_LENGTH, sizeof(share_tx_item));
++    if (tx_queue == NULL) {
++        ESP_LOGW(TAG, "TX queue unavailable; using synchronous submissions");
++        return false;
++    }
++    if (xTaskCreate(stratum_tx_task, "stratum tx", 8192, state, 16, NULL) != pdPASS) {
++        vQueueDelete(tx_queue);
++        tx_queue = NULL;
++        ESP_LOGW(TAG, "TX task unavailable; using synchronous submissions");
++        return false;
++    }
++    ESP_LOGI(TAG, "V1 asynchronous submissions enabled; queue=%d", SHARE_TX_QUEUE_LENGTH);
++    return true;
++}
++
++void stratum_tx_submit(GlobalState *state, const bm_job *snapshot,
++                       uint32_t nonce, uint32_t version_bits,
++                       uint64_t received_us, bool block_candidate)
++{
++    share_tx_item item = {
++        .epoch = snapshot->v1_session_epoch,
++        .pool_index = snapshot->v1_pool_index,
++        .job_id = snapshot->jobid,
++        .extranonce2 = snapshot->extranonce2,
++        .ntime = snapshot->ntime,
++        .nonce = nonce,
++        .version_bits = version_bits,
++        .received_us = received_us,
++        .block_candidate = block_candidate,
++    };
++    if (block_candidate || tx_queue == NULL) {
++        taskENTER_CRITICAL(&stats_lock);
++        if (block_candidate) {
++            priority_waiters++;
++            stats.direct_blocks++;
++        }
++        stats.synchronous++;
++        taskEXIT_CRITICAL(&stats_lock);
++        dispatch_item(state, &item);
++        if (block_candidate) {
++            taskENTER_CRITICAL(&stats_lock);
++            priority_waiters--;
++            taskEXIT_CRITICAL(&stats_lock);
++        }
++        return;
++    }
++
++    char *job_id = snapshot->jobid ? strdup(snapshot->jobid) : NULL;
++    char *extranonce2 = snapshot->extranonce2 ? strdup(snapshot->extranonce2) : NULL;
++    if (job_id == NULL || extranonce2 == NULL) {
++        free(job_id);
++        free(extranonce2);
++        taskENTER_CRITICAL(&stats_lock);
++        stats.synchronous++;
++        taskEXIT_CRITICAL(&stats_lock);
++        ESP_LOGW(TAG, "TX copy unavailable; using synchronous submission");
++        dispatch_item(state, &item);
++        return;
++    }
++    item.job_id = job_id;
++    item.extranonce2 = extranonce2;
++
++    if (xQueueSend(tx_queue, &item, 0) == pdTRUE) {
++        UBaseType_t waiting = uxQueueMessagesWaiting(tx_queue);
++        taskENTER_CRITICAL(&stats_lock);
++        stats.queued++;
++        if (waiting > stats.high_water) stats.high_water = waiting;
++        taskEXIT_CRITICAL(&stats_lock);
++    } else {
++        taskENTER_CRITICAL(&stats_lock);
++        stats.full++;
++        uint32_t full = stats.full;
++        taskEXIT_CRITICAL(&stats_lock);
++        // Block candidates never enter this overload branch.
++        if (full == 1 || full % 100 == 0) {
++            ESP_LOGW(TAG, "TX queue full; ordinary share dropped (total=%" PRIu32 ")", full);
++        }
++        release_item(&item);
++    }
++}
+diff --git a/main/tasks/stratum_tx_task.h b/main/tasks/stratum_tx_task.h
+new file mode 100644
+--- /dev/null
++++ b/main/tasks/stratum_tx_task.h
+@@ -0,0 +1,20 @@
++#ifndef STRATUM_TX_TASK_H_
++#define STRATUM_TX_TASK_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++typedef struct GlobalState GlobalState;
++typedef struct bm_job bm_job;
++
++// Start before ASIC_result_task. Failure retains synchronous submission.
++bool stratum_tx_init(GlobalState *state);
++
++// Uses the snapshot's immutable V1 session identity. Borrows its strings during
++// this call; an ordinary queued share owns independent copies until dispatch.
++// Block candidates take a direct priority path, never the ordinary drop policy.
++void stratum_tx_submit(GlobalState *state, const bm_job *snapshot,
++                       uint32_t nonce, uint32_t version_bits,
++                       uint64_t received_us, bool block_candidate);
++
++#endif
+diff --git a/main/tasks/stratum_v1_task.c b/main/tasks/stratum_v1_task.c
+--- a/main/tasks/stratum_v1_task.c
++++ b/main/tasks/stratum_v1_task.c
+@@ -86,6 +86,80 @@
+     return uid;
+ }
+ 
++// The receive task owns connection publication/cleanup; the submission worker
++// may only use a connection while holding stratum_tx_lock. No raw transport
++// pointer or pool selection is allowed to outlive that lock in the TX path.
++static bool v1_connection_matches(GlobalState *gs, esp_transport_handle_t transport,
++                                  uint64_t epoch)
++{
++    return epoch != 0 && gs->stratum_protocol == STRATUM_PROTOCOL_V1 &&
++           gs->transport == transport && gs->v1_session_epoch == epoch;
++}
++
++// Used only inside stratum_v1_task(), where transport and connection_epoch are
++// local immutable connection identity. The predicate also suppresses writes
++// after the coordinator interrupts this connection.
++#define V1_SESSION_WRITE(expression) do { \
++    pthread_mutex_lock(&GLOBAL_STATE->stratum_tx_lock); \
++    if (v1_connection_matches(GLOBAL_STATE, transport, connection_epoch)) { \
++        int write_result = (expression); \
++        if (write_result <= 0) { \
++            GLOBAL_STATE->v1_session_ready = false; \
++            ++GLOBAL_STATE->v1_session_epoch; \
++            esp_transport_close(transport); \
++        } \
++    } \
++    pthread_mutex_unlock(&GLOBAL_STATE->stratum_tx_lock); \
++} while (0)
++
++int stratum_v1_dispatch_share(GlobalState *gs, uint64_t epoch,
++                             uint16_t pool_index, const char *job_id,
++                             const char *extranonce2, uint32_t ntime,
++                             uint32_t nonce, uint32_t version_bits,
++                             uint64_t *sent_time_us)
++{
++    if (sent_time_us) *sent_time_us = 0;
++    if (!job_id || !extranonce2) return STRATUM_V1_TX_FAILED;
++    pthread_mutex_lock(&gs->stratum_tx_lock);
++    esp_transport_handle_t transport = gs->transport;
++    if (!transport ||
++        !v1_connection_matches(gs, transport, epoch) ||
++        gs->v1_session_pool_index != pool_index ||
++        pool_index >= sizeof(gs->SYSTEM_MODULE.pools) / sizeof(gs->SYSTEM_MODULE.pools[0])) {
++        pthread_mutex_unlock(&gs->stratum_tx_lock);
++        return STRATUM_V1_TX_STALE;
++    }
++    if (!gs->v1_session_ready) {
++        pthread_mutex_unlock(&gs->stratum_tx_lock);
++        return STRATUM_V1_TX_NOT_READY;
++    }
++    const char *username = gs->SYSTEM_MODULE.pools[pool_index].user;
++    int ret = username ? STRATUM_V1_submit_share(transport, stratum_get_next_uid(gs),
++                        username, job_id, extranonce2, ntime, nonce, version_bits,
++                        sent_time_us) : STRATUM_V1_TX_FAILED;
++    if (ret <= 0) {
++        // A partial JSON write cannot be followed by another message on the
++        // same stream. Wake the receiver and invalidate pending work immediately.
++        gs->v1_session_ready = false;
++        ++gs->v1_session_epoch;
++        esp_transport_close(transport);
++        ret = STRATUM_V1_TX_FAILED;
++    }
++    pthread_mutex_unlock(&gs->stratum_tx_lock);
++    return ret;
++}
++
++void stratum_v1_interrupt_connection(GlobalState *gs)
++{
++    pthread_mutex_lock(&gs->stratum_tx_lock);
++    gs->v1_session_ready = false;
++    ++gs->v1_session_epoch;
++    if (gs->stratum_protocol == STRATUM_PROTOCOL_V1 && gs->transport) {
++        esp_transport_close(gs->transport);
++    }
++    pthread_mutex_unlock(&gs->stratum_tx_lock);
++}
++
+ 
+ static void stratum_v1_reset_uid(GlobalState *GLOBAL_STATE)
+ {
+@@ -98,14 +172,19 @@
+ void stratum_v1_close_connection(GlobalState *GLOBAL_STATE)
+ {
+     ESP_LOGE(TAG, "Shutting down socket and restarting...");
+-    taskENTER_CRITICAL(&GLOBAL_STATE->stratum_mux);
++    pthread_mutex_lock(&GLOBAL_STATE->stratum_tx_lock);
+     esp_transport_handle_t transport = GLOBAL_STATE->transport;
+     GLOBAL_STATE->transport = NULL;
+-    taskEXIT_CRITICAL(&GLOBAL_STATE->stratum_mux);
++    GLOBAL_STATE->v1_session_ready = false;
++    ++GLOBAL_STATE->v1_session_epoch;
+ 
+     if (transport != NULL) {
+         esp_transport_close(transport);
+-    }
++        // Called by the receive task after its read has returned. The TX mutex
++        // guarantees no queued submit still owns this transport.
++        esp_transport_destroy(transport);
++    }
++    pthread_mutex_unlock(&GLOBAL_STATE->stratum_tx_lock);
+     SYSTEM_clean_jobs_queue(GLOBAL_STATE);
+     vTaskDelay(1000 / portTICK_PERIOD_MS);
+ }
+@@ -272,9 +351,11 @@
+         char * cert = GLOBAL_STATE->SYSTEM_MODULE.pools[pool_idx].cert;
+         retry_critical_attempts = 0;
+ 
+-        GLOBAL_STATE->transport = STRATUM_V1_transport_init(tls, cert);
++        // Keep the new connection private until connect succeeds. A queued
++        // result must never observe an unconnected or half-initialized handle.
++        esp_transport_handle_t transport = STRATUM_V1_transport_init(tls, cert);
+         // Check if transport was initialized
+-        if (GLOBAL_STATE->transport == NULL) {
++        if (transport == NULL) {
+             ESP_LOGE(TAG, "Transport initialization failed.");
+             if (++retry_critical_attempts > MAX_CRITICAL_RETRY_ATTEMPTS) {
+                 ESP_LOGE(TAG, "Max retry attempts reached, restarting...");
+@@ -289,23 +370,39 @@
+         // Use the already-resolved IP to avoid a second DNS lookup inside esp_transport_connect.
+         // This prevents long DNS timeouts from blocking the lwIP stack and starving the HTTP server.
+         if (tls != DISABLED) {
+-            esp_transport_ssl_set_common_name(GLOBAL_STATE->transport, stratum_url);
++            esp_transport_ssl_set_common_name(transport, stratum_url);
+         }
+         ESP_LOGI(TAG, "Transport initialized, connecting to %s:%d (%s)", stratum_url, port, conn_info.host_ip);
+-        esp_err_t ret = esp_transport_connect(GLOBAL_STATE->transport, conn_info.host_ip, port, TRANSPORT_TIMEOUT_MS);
++        esp_err_t ret = esp_transport_connect(transport, conn_info.host_ip, port, TRANSPORT_TIMEOUT_MS);
+         if (ret != ESP_OK) {
+             retry_attempts++;
+             ESP_LOGE(TAG, "Transport unable to connect to %s:%d (errno %d). Attempt: %d", stratum_url, port, ret, retry_attempts);
+             // close the transport
+-            esp_transport_close(GLOBAL_STATE->transport);
+-            esp_transport_destroy(GLOBAL_STATE->transport);
+-            GLOBAL_STATE->transport = NULL;
++            esp_transport_close(transport);
++            esp_transport_destroy(transport);
+             // instead of restarting, retry this every 5 seconds
+             vTaskDelay(5000 / portTICK_PERIOD_MS);
+             continue;
+         }
+ 
+-        stratum_socket_set_options(GLOBAL_STATE->transport);
++        stratum_socket_set_options(transport);
++
++        if (protocol_coordinator_v1_should_shutdown()) {
++            esp_transport_close(transport);
++            esp_transport_destroy(transport);
++            clear_active_job_ids(active_job_ids, &active_job_ids_count);
++            protocol_coordinator_v1_exited();
++            vTaskDelete(NULL);
++            return;
++        }
++
++        pthread_mutex_lock(&GLOBAL_STATE->stratum_tx_lock);
++        GLOBAL_STATE->transport = transport;
++        uint64_t connection_epoch = ++GLOBAL_STATE->v1_session_epoch;
++        GLOBAL_STATE->v1_session_pool_index = pool_idx;
++        GLOBAL_STATE->v1_session_ready = false;
++        stratum_v1_reset_uid(GLOBAL_STATE);
++        pthread_mutex_unlock(&GLOBAL_STATE->stratum_tx_lock);
+ 
+         const char *protocol = (conn_info.addr_family == AF_INET6) ? "IPv6" : "IPv4";
+         const char *tls_status;
+@@ -321,15 +418,14 @@
+                  sizeof(GLOBAL_STATE->SYSTEM_MODULE.pool_connection_info),
+                  "%s%s", protocol, tls_status);
+ 
+-        stratum_v1_reset_uid(GLOBAL_STATE);
+         SYSTEM_clean_jobs_queue(GLOBAL_STATE);
+ 
+         ///// Start Stratum Action
+         // mining.configure - ID: 1
+-        STRATUM_V1_configure_version_rolling(GLOBAL_STATE->transport, stratum_get_next_uid(GLOBAL_STATE), &GLOBAL_STATE->version_mask);
++        V1_SESSION_WRITE(STRATUM_V1_configure_version_rolling(transport, stratum_get_next_uid(GLOBAL_STATE), &GLOBAL_STATE->version_mask));
+ 
+         // mining.subscribe - ID: 2
+-        STRATUM_V1_subscribe(GLOBAL_STATE->transport, stratum_get_next_uid(GLOBAL_STATE), GLOBAL_STATE->DEVICE_CONFIG.family.asic.name);
++        V1_SESSION_WRITE(STRATUM_V1_subscribe(transport, stratum_get_next_uid(GLOBAL_STATE), GLOBAL_STATE->DEVICE_CONFIG.family.asic.name));
+ 
+         char *username = GLOBAL_STATE->SYSTEM_MODULE.pools[pool_idx].user;
+         char *password = GLOBAL_STATE->SYSTEM_MODULE.pools[pool_idx].pass;
+@@ -337,7 +433,7 @@
+         int authorize_message_id = stratum_get_next_uid(GLOBAL_STATE);
+ 
+         //mining.authorize - ID: 3
+-        STRATUM_V1_authorize(GLOBAL_STATE->transport, authorize_message_id, username, password);
++        V1_SESSION_WRITE(STRATUM_V1_authorize(transport, authorize_message_id, username, password));
+ 
+         while (1) {
+             // Check if coordinator wants us to shut down
+@@ -349,7 +445,7 @@
+                 vTaskDelete(NULL);
+             }
+ 
+-            char *line = STRATUM_V1_receive_jsonrpc_line(GLOBAL_STATE->transport);
++            char *line = STRATUM_V1_receive_jsonrpc_line(transport);
+             if (!line) {
+                 ESP_LOGE(TAG, "Failed to receive JSON-RPC line, reconnecting...");
+                 retry_attempts++;
+@@ -384,6 +480,10 @@
+                 case MINING_NOTIFY:
+                     {
+                         mining_notify *notify = stratum_api_v1_message.mining_notification;
++                        if (notify) {
++                            notify->v1_session_epoch = connection_epoch;
++                            notify->v1_pool_index = pool_idx;
++                        }
+                         bool is_duplicate = false;
+                         if (notify && notify->job_id) {
+                             if (notify->clean_jobs) {
+@@ -455,7 +555,7 @@
+                     break;
+ 
+                 case MINING_PING:
+-                    STRATUM_V1_pong(GLOBAL_STATE->transport, stratum_api_v1_message.message_id);
++                    V1_SESSION_WRITE(STRATUM_V1_pong(transport, stratum_api_v1_message.message_id));
+                     break;
+ 
+                 case CLIENT_RECONNECT:
+@@ -468,7 +568,7 @@
+                     break;
+ 
+                 case CLIENT_GET_VERSION:
+-                    STRATUM_V1_send_version(GLOBAL_STATE->transport, stratum_api_v1_message.message_id);
++                    V1_SESSION_WRITE(STRATUM_V1_send_version(transport, stratum_api_v1_message.message_id));
+                     break;
+                 case STRATUM_RESULT:
+                     {
+@@ -492,13 +592,18 @@
+                             if (stratum_api_v1_message.response_success) {
+                                 ESP_LOGI(TAG, "setup message accepted");
+                                 if (stratum_api_v1_message.message_id == authorize_message_id) {
++                                    pthread_mutex_lock(&GLOBAL_STATE->stratum_tx_lock);
++                                    if (v1_connection_matches(GLOBAL_STATE, transport, connection_epoch)) {
++                                        GLOBAL_STATE->v1_session_ready = true;
++                                    }
++                                    pthread_mutex_unlock(&GLOBAL_STATE->stratum_tx_lock);
+                                     uint16_t difficulty = GLOBAL_STATE->SYSTEM_MODULE.pools[pool_idx].difficulty;
+                                     if (difficulty > 0) {
+-                                        STRATUM_V1_suggest_difficulty(GLOBAL_STATE->transport, stratum_get_next_uid(GLOBAL_STATE), difficulty);
++                                        V1_SESSION_WRITE(STRATUM_V1_suggest_difficulty(transport, stratum_get_next_uid(GLOBAL_STATE), difficulty));
+                                     }
+                                     bool extranonce_subscribe = GLOBAL_STATE->SYSTEM_MODULE.pools[pool_idx].extranonce_subscribe;
+                                     if (extranonce_subscribe) {
+-                                        STRATUM_V1_extranonce_subscribe(GLOBAL_STATE->transport, stratum_get_next_uid(GLOBAL_STATE));
++                                        V1_SESSION_WRITE(STRATUM_V1_extranonce_subscribe(transport, stratum_get_next_uid(GLOBAL_STATE)));
+                                     }
+                                 }
+                             } else {
+diff --git a/main/tasks/stratum_v1_task.h b/main/tasks/stratum_v1_task.h
+--- a/main/tasks/stratum_v1_task.h
++++ b/main/tasks/stratum_v1_task.h
+@@ -1,9 +1,27 @@
+ #ifndef STRATUM_V1_TASK_H_
+ #define STRATUM_V1_TASK_H_
+ 
++#include <stdint.h>
++
+ typedef struct GlobalState GlobalState;
++
++#define STRATUM_V1_TX_FAILED (-1)
++#define STRATUM_V1_TX_STALE (-2)
++#define STRATUM_V1_TX_NOT_READY (-3)
+ 
+ void stratum_v1_task(void *pvParameters);
+ void stratum_v1_close_connection(GlobalState *GLOBAL_STATE);
++// Coordinator-only interrupt: close the socket to wake the receiver; the V1
++// task retains ownership and performs final cleanup after its receive returns.
++void stratum_v1_interrupt_connection(GlobalState *GLOBAL_STATE);
++
++// Send an immutable queued result only on the connection that created its job.
++// Returns positive complete-message byte count, TX_STALE, TX_NOT_READY (same
++// session, authorization still pending), or TX_FAILED.
++int stratum_v1_dispatch_share(GlobalState *GLOBAL_STATE, uint64_t epoch,
++                             uint16_t pool_index, const char *job_id,
++                             const char *extranonce2, uint32_t ntime,
++                             uint32_t nonce, uint32_t version_bits,
++                             uint64_t *sent_time_us);
+ 
+ #endif // STRATUM_V1_TASK_H_
+diff --git a/tools/NEONTIDE-BUILD.md b/tools/NEONTIDE-BUILD.md
+new file mode 100644
+--- /dev/null
++++ b/tools/NEONTIDE-BUILD.md
+@@ -0,0 +1,79 @@
++# Build NeonTide Axe v0.1
++
++This candidate extends ESP-Miner v2.15.4 at commit
++`d212a0f948cb3ffd90c7ca9572e9b2cf2d865d80`. Apply the supplied patch to your
++existing `~/Downloads/NeonTide-Axe` checkout first. Keep that checkout on its
++original commit while applying the patch as working-tree changes.
++
++## Start the build
++
++```bash
++bash "$HOME/Downloads/NeonTide-Axe/tools/neontide-build.command"
++```
++
++To check prerequisites without running npm or compiling:
++
++```bash
++bash "$HOME/Downloads/NeonTide-Axe/tools/neontide-build.command" --check-only
++```
++
++The launcher reuses the upstream build sequence. It builds the Angular web UI,
++then embeds it in the ESP32-S3 firmware. It uses a separate configuration in
++`build/neontide-0.1.0-exp` and labels the firmware `neontide-0.1.0-exp`.
++It does not flash a miner, create factory configuration, or change a miner's
++pool, payout, voltage, clock, or cooling settings.
++
++## One-time requirements
++
++- Git and Xcode command line tools, already needed for the earlier clone/build.
++- Node.js 22 or newer and npm. Upstream CI uses Node.js 24.14.0.
++- **ESP-IDF v6.0.2** with tools installed for **ESP32-S3**.
++- CMake and Ninja, available through the ESP-IDF environment or a package manager.
++- Internet access for the first npm install and ESP-IDF managed dependencies.
++
++Espressif's [v6.0.2 macOS setup guide](https://docs.espressif.com/projects/esp-idf/en/v6.0.2/esp32s3/get-started/linux-macos-setup-legacy.html)
++describes the Git-based setup that matches this repository. If you already have
++an ESP-IDF installation manager setup, activate its **v6.0.2** environment
++instead of installing another copy.
++
++For the Git-based setup, install CMake/Ninja first if missing. With an existing
++Homebrew installation:
++
++```bash
++brew install cmake ninja
++```
++
++Then install only the ESP32-S3 toolchain in a version-specific directory:
++
++```bash
++mkdir -p "$HOME/esp/v6.0.2"
++git clone --branch v6.0.2 --recursive https://github.com/espressif/esp-idf.git "$HOME/esp/v6.0.2/esp-idf"
++cd "$HOME/esp/v6.0.2/esp-idf"
++./install.sh esp32s3
++. ./export.sh
++```
++
++If that directory already exists, activate its `export.sh` and check
++`idf.py --version`; do not clone over it. A supported Python 3.10 or newer is
++required by the ESP-IDF installer. The launcher also recognizes
++`~/esp/esp-idf/export.sh`, or you can set `NEONTIDE_IDF_EXPORT` to an installed
++activation script. If Node/npm are managed with nvm, activate Node in Terminal
++before invoking the build launcher.
++
++The source ZIP omitted the secp256k1 Git submodule. Your original recursive
++clone retains the exact pin. The normal build launcher initializes that pinned
++submodule if it is absent; `--check-only` only reports it. The launcher stops if
++an existing submodule is modified or at a different commit.
++
++## Outputs
++
++After a successful build, the directory `build/neontide-0.1.0-exp` contains:
++
++- `NeonTide-Axe-0.1.0-exp.bin` — experimental application image.
++- `neontide-build-receipt.json` — build identity and binary hash.
++- `SHA256SUMS.txt` — SHA-256 digest of the named application image.
++- `build-*.log` — compilation output for troubleshooting.
++
++A successful compilation is not a hardware test or proof of faster mining.
++This launcher does not install the result. Retain the stock Gamma 602 recovery
++image and current settings for the later, separate device test.
+diff --git a/tools/neontide-build.command b/tools/neontide-build.command
+new file mode 100755
+--- /dev/null
++++ b/tools/neontide-build.command
+@@ -0,0 +1,137 @@
++#!/usr/bin/env bash
++# Build the patched upstream checkout. This script has no device/flash commands.
++set -eo pipefail
++
++neontide_root="$(cd "$(dirname "$0")/.." && pwd -P)"
++neontide_version="neontide-0.1.0-exp"
++neontide_base="d212a0f948cb3ffd90c7ca9572e9b2cf2d865d80"
++neontide_check_only=0
++case "${1:-}" in
++    --check-only) neontide_check_only=1 ;;
++    '') ;;
++    *) printf '%s\n' 'Usage: bash tools/neontide-build.command [--check-only]' >&2; exit 2 ;;
++esac
++if [ "$#" -gt 1 ]; then
++    printf '%s\n' 'Only --check-only is supported.' >&2
++    exit 2
++fi
++
++fail() { printf '\nBUILD STOPPED: %s\n' "$*" >&2; exit 1; }
++cd "$neontide_root"
++command -v git >/dev/null 2>&1 || fail 'Git is missing. Install the Xcode command line tools.'
++neontide_head="$(git rev-parse HEAD 2>/dev/null)" || fail 'Use the patched original NeonTide-Axe Git checkout; the source ZIP omits the pinned submodule.'
++[ "$neontide_head" = "$neontide_base" ] || fail "Expected the v2.15.4 base ($neontide_base) with the NeonTide patch applied. This checkout has a different HEAD."
++[ -f main/tasks/asic_result_task.c ] && [ -f sdkconfig.defaults ] || fail 'The ESP-Miner project files are missing.'
++
++# Finder launches may omit package-manager paths. Prefer the caller's tools.
++for neontide_bin in /opt/homebrew/bin /usr/local/bin; do
++    if [ -d "$neontide_bin" ]; then PATH="$PATH:$neontide_bin"; fi
++done
++export PATH
++
++if ! command -v idf.py >/dev/null 2>&1; then
++    for neontide_export in "${NEONTIDE_IDF_EXPORT:-}" "${IDF_PATH:+$IDF_PATH/export.sh}" "$HOME/esp/v6.0.2/esp-idf/export.sh" "$HOME/esp/esp-idf/export.sh"; do
++        if [ -n "$neontide_export" ] && [ -f "$neontide_export" ]; then
++            # ESP-IDF activation is the installed framework's normal setup.
++            . "$neontide_export"
++            break
++        fi
++    done
++fi
++command -v idf.py >/dev/null 2>&1 || fail 'ESP-IDF v6.0.2 is not active. Follow tools/NEONTIDE-BUILD.md, then rerun this command.'
++neontide_idf_version="$(idf.py --version)"
++case "$neontide_idf_version" in
++    'ESP-IDF v6.0.2') ;;
++    *) fail "This candidate uses ESP-IDF v6.0.2; found $neontide_idf_version. Activate the matching environment first." ;;
++esac
++[ -n "${IDF_PATH:-}" ] && [ -f "$IDF_PATH/tools/cmake/project.cmake" ] || fail 'The ESP-IDF environment is incomplete; activate its export.sh.'
++for neontide_tool in node npm python3 cmake ninja; do
++    command -v "$neontide_tool" >/dev/null 2>&1 || fail "$neontide_tool is missing from this Terminal environment. See tools/NEONTIDE-BUILD.md."
++done
++neontide_node_major="$(node -p 'Number(process.versions.node.split(".")[0])')"
++case "$neontide_node_major" in
++    ''|*[!0-9]*) fail 'Could not determine the Node.js version.' ;;
++esac
++[ "$neontide_node_major" -ge 22 ] || fail 'Node.js 22 or newer is required by the upstream AxeOS package.'
++
++neontide_submodule='components/libsecp256k1/libsecp256k1'
++neontide_pinned_submodule="$(git ls-tree "$neontide_base" -- "$neontide_submodule" | awk '$1 == "160000" {print $3}')"
++[ -n "$neontide_pinned_submodule" ] || fail 'The upstream secp256k1 submodule pin is missing.'
++if [ ! -f "$neontide_submodule/src/secp256k1.c" ]; then
++    if [ "$neontide_check_only" -eq 1 ]; then
++        fail 'The pinned secp256k1 submodule is missing. Run git submodule update --init --recursive in this checkout.'
++    fi
++    git submodule update --init --recursive -- "$neontide_submodule"
++fi
++neontide_actual_submodule="$(git -C "$neontide_submodule" rev-parse HEAD 2>/dev/null)" || fail 'Cannot identify the secp256k1 submodule.'
++[ "$neontide_actual_submodule" = "$neontide_pinned_submodule" ] || fail 'secp256k1 differs from the upstream pin; inspect the submodule before building.'
++[ -z "$(git -C "$neontide_submodule" status --porcelain --untracked-files=no)" ] || fail 'secp256k1 has local modifications; inspect them before building.'
++
++printf '\nReady: %s | %s | Node %s\n' "$neontide_version" "$neontide_idf_version" "$(node --version)"
++if [ "$neontide_check_only" -eq 1 ]; then
++    printf '%s\n' 'Preflight passed. No frontend or firmware build was run.'
++    exit 0
++fi
++
++# Use a separate configuration and output directory; existing build files stay available.
++neontide_build="$neontide_root/build/neontide-0.1.0-exp"
++mkdir -p "$neontide_build"
++neontide_log="$neontide_build/build-$(date +%Y%m%d-%H%M%S).log"
++exec > >(tee "$neontide_log") 2>&1
++printf 'Building in %s\n' "$neontide_build"
++
++# Reuse the repository's CI sequence: lockfile install, UI build, then embedded firmware.
++(
++    cd main/http_server/axe-os
++    npm ci
++    npm run build
++)
++GITHUB_ACTIONS=true idf.py -B "$neontide_build" \
++    -D "SDKCONFIG=$neontide_build/sdkconfig" \
++    -D "SDKCONFIG_DEFAULTS=$neontide_root/sdkconfig.defaults" \
++    -D IDF_TARGET=esp32s3 \
++    -D "PROJECT_VER=$neontide_version" build
++
++python3 - "$neontide_build" "$neontide_version" "$neontide_head" "$neontide_actual_submodule" <<'PY'
++import hashlib, json, pathlib, shutil, subprocess, sys
++from datetime import datetime, timezone
++build = pathlib.Path(sys.argv[1])
++version, upstream, submodule = sys.argv[2:]
++description = json.loads((build / 'project_description.json').read_text())
++if description.get('target') != 'esp32s3' or description.get('project_version') != version:
++    raise SystemExit('Build identity mismatch; no named candidate was created.')
++firmware = build / 'esp-miner.bin'
++if not firmware.is_file() or firmware.stat().st_size == 0:
++    raise SystemExit('The firmware build produced no esp-miner.bin.')
++candidate = build / 'NeonTide-Axe-0.1.0-exp.bin'
++shutil.copyfile(firmware, candidate)
++digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
++diff = subprocess.check_output(['git', 'diff', '--binary', 'HEAD', '--'])
++paths = subprocess.check_output(['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard']).split(b'\0')
++source_hashes = {}
++for raw_path in sorted(set(paths)):
++    if not raw_path:
++        continue
++    path = pathlib.Path(raw_path.decode())
++    if path.is_symlink():
++        source_hashes[path.as_posix()] = {'symlink': str(path.readlink())}
++    elif path.is_file():
++        source_hashes[path.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
++receipt = {
++    'project_version': version, 'target': 'esp32s3', 'esp_idf_version': '6.0.2',
++    'upstream_commit': upstream, 'secp256k1_commit': submodule,
++    'built_at_utc': datetime.now(timezone.utc).isoformat(),
++    'binary': candidate.name, 'bytes': candidate.stat().st_size, 'sha256': digest,
++    'tracked_diff_sha256': hashlib.sha256(diff).hexdigest(),
++    'source_files_sha256': source_hashes,
++    'scope': 'Compilation only. No miner was contacted or flashed; no hardware performance claim.'
++}
++for name, path in (('dependencies_lock_sha256', pathlib.Path('dependencies.lock')),
++                   ('sdkconfig_sha256', build / 'sdkconfig')):
++    receipt[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
++(build / 'neontide-build-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
++(build / 'SHA256SUMS.txt').write_text(digest + '  ' + candidate.name + '\n')
++print('\nBuild complete:', candidate)
++print('Receipt:', build / 'neontide-build-receipt.json')
++print('This is an experimental application image, not a factory recovery image.')
++PY
+diff --git a/tools/neontide-tests/test_block_target.py b/tools/neontide-tests/test_block_target.py
+new file mode 100644
+--- /dev/null
++++ b/tools/neontide-tests/test_block_target.py
+@@ -0,0 +1,65 @@
++#!/usr/bin/env python3
++"""Compile the real exact-target comparator; check against Python integers."""
++import ctypes
++import hashlib
++import json
++import os
++from pathlib import Path
++import random
++import shlex
++import subprocess
++import tempfile
++
++
++def target(bits):
++    size = bits >> 24
++    word = bits & 0x7fffff
++    value = word >> (8 * (3 - size)) if size <= 3 else word << (8 * (size - 3))
++    return value if value > 0 and value.bit_length() <= 256 and not bits & 0x800000 else None
++
++
++def main():
++    root = Path(__file__).resolve().parents[2]
++    compiler = shlex.split(os.environ.get('CC', 'cc'))
++    with tempfile.TemporaryDirectory(prefix='neontide-target-') as folder:
++        lib = Path(folder) / 'target.so'
++        subprocess.run(compiler + ['-std=c11', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
++            '-I' + str(root / 'components/stratum/include'),
++            str(root / 'components/stratum/block_target.c'), '-o', str(lib)], check=True)
++        check = ctypes.CDLL(str(lib)).hash_meets_compact_target
++        check.argtypes = [ctypes.POINTER(ctypes.c_ubyte), ctypes.c_uint32]
++        check.restype = ctypes.c_bool
++        cases = 0
++
++        def verify(bits, integer):
++            nonlocal cases
++            raw = (ctypes.c_ubyte * 32).from_buffer_copy(integer.to_bytes(32, 'little'))
++            expected = target(bits)
++            assert check(raw, bits) == (expected is not None and integer <= expected), (hex(bits), integer)
++            cases += 1
++
++        # Mainnet, regtest, tiny compact values, sign, zero, overflow, and edges.
++        values = [0x1d00ffff, 0x207fffff, 0x01010000, 0x02008000, 0x03000001,
++                  0x220000ff, 0x2100ffff, 0x20010000, 0x1d80ffff,
++                  0, 0x01000001, 0x23000001, 0x22000100, 0x21010000]
++        rng = random.Random(2087)
++        values += [rng.getrandbits(32) for _ in range(512)]
++        for bits in values:
++            t = target(bits)
++            nums = [0, (1 << 256) - 1, rng.getrandbits(256)]
++            if t is not None:
++                nums += [t, t - 1]
++                if t < (1 << 256) - 1: nums.append(t + 1)
++            for num in nums: verify(bits, num)
++        header = bytes.fromhex('01000000' + '00' * 32 +
++            '3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a' +
++            '29ab5f49ffff001d1dac2b7c')
++        digest = hashlib.sha256(hashlib.sha256(header).digest()).digest()
++        assert digest[::-1].hex() == '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f'
++        verify(0x1d00ffff, int.from_bytes(digest, 'little'))
++        print(json.dumps({'status': 'pass', 'comparisons': cases,
++            'coverage': 'Genesis, exact target equality, little-endian order, negative/zero/overflow targets'}))
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tools/neontide-tests/test_build_launcher.py b/tools/neontide-tests/test_build_launcher.py
+new file mode 100644
+--- /dev/null
++++ b/tools/neontide-tests/test_build_launcher.py
+@@ -0,0 +1,128 @@
++"""Build-launcher boundaries with simulated tools; never compiles or flashes firmware."""
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++
++SCRIPT = Path(__file__).resolve().parents[1] / "neontide-build.command"
++BASE = "d212a0f948cb3ffd90c7ca9572e9b2cf2d865d80"
++PIN = "1" * 40
++
++
++class BuildLauncherTests(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory(prefix="neontide-build-test-")
++        self.addCleanup(self.temp.cleanup)
++        self.root = Path(self.temp.name) / "checkout with spaces"
++        self.bin = Path(self.temp.name) / "stub-bin"
++        self.idf = Path(self.temp.name) / "sdk"
++        self.bin.mkdir()
++        (self.root / "tools").mkdir(parents=True)
++        shutil.copy2(SCRIPT, self.root / "tools/neontide-build.command")
++        for name in ("main/tasks/asic_result_task.c", "sdkconfig.defaults",
++                     "components/libsecp256k1/libsecp256k1/src/secp256k1.c"):
++            path = self.root / name
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_text("fixture\n")
++        (self.root / "main/http_server/axe-os").mkdir(parents=True)
++        (self.idf / "tools/cmake").mkdir(parents=True)
++        (self.idf / "tools/cmake/project.cmake").write_text("fixture\n")
++        self.calls = Path(self.temp.name) / "calls.jsonl"
++        self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
++                        IDF_PATH=str(self.idf), STUB_CALLS=str(self.calls))
++        self.env.pop("NEONTIDE_IDF_EXPORT", None)
++        self.tool("git", f'''import sys
++args=sys.argv[1:]
++if args[:1]==['-C']:
++    args=args[2:]
++    if args==['rev-parse','HEAD']: print('{PIN}')
++    elif args[:1]==['status']: pass
++    else: sys.exit(10)
++elif args==['rev-parse','HEAD']: print('{BASE}')
++elif args[:1]==['ls-tree']: print('160000 commit {PIN}\\tcomponents/libsecp256k1/libsecp256k1')
++elif args[:1]==['diff']: print('fixture diff')
++elif args[:1]==['ls-files']: sys.stdout.write('sdkconfig.defaults\\0')
++else: sys.exit(11)
++''')
++        self.tool("node", "import sys\nprint('24' if sys.argv[1]=='-p' else 'v24.14.0')\n")
++        self.tool("npm", "pass\n")
++        for name in ("cmake", "ninja"):
++            self.tool(name, "pass\n")
++        self.idf_tool()
++
++    def tool(self, name, source):
++        python = shutil.which("python3")
++        content = (f"#!{python}\nimport json,os,pathlib,sys\n"
++                   "with open(os.environ['STUB_CALLS'],'a') as out: out.write(json.dumps([pathlib.Path(sys.argv[0]).name,*sys.argv[1:]])+'\\n')\n"
++                   + source)
++        path = self.bin / name
++        path.write_text(content)
++        path.chmod(0o755)
++
++    def idf_tool(self, version="ESP-IDF v6.0.2", failure=False):
++        self.tool("idf.py", f'''import pathlib,json,sys
++if sys.argv[1:]==['--version']:
++    print({version!r})
++    sys.exit(0)
++if {failure!r}: sys.exit(17)
++args=sys.argv[1:]
++assert args[-1]=='build' and 'flash' not in args
++build=pathlib.Path(args[args.index('-B')+1])
++build.mkdir(parents=True,exist_ok=True)
++(build/'project_description.json').write_text(json.dumps({{'target':'esp32s3','project_version':'neontide-0.1.0-exp'}}))
++(build/'esp-miner.bin').write_bytes(b'SIMULATED BUILD OUTPUT, NOT FIRMWARE')
++''')
++
++    def run_launcher(self, *args):
++        return subprocess.run(["bash", str(self.root / "tools/neontide-build.command"), *args],
++                              env=self.env, text=True, capture_output=True, timeout=20)
++
++    def recorded(self):
++        return [json.loads(line) for line in self.calls.read_text().splitlines()]
++
++    def test_check_only_does_not_build_or_download(self):
++        result = self.run_launcher("--check-only")
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        self.assertFalse((self.root / "build").exists())
++        self.assertFalse(any(c[0] == "npm" or "build" in c or "submodule" in c for c in self.recorded()))
++
++    def test_wrong_idf_stops_before_build(self):
++        self.idf_tool("ESP-IDF v6.1.0")
++        result = self.run_launcher()
++        self.assertNotEqual(result.returncode, 0)
++        self.assertIn("v6.0.2", result.stderr)
++        self.assertFalse(any(c[0] == "npm" for c in self.recorded()))
++
++    def test_missing_submodule_check_only_is_read_only(self):
++        (self.root / "components/libsecp256k1/libsecp256k1/src/secp256k1.c").unlink()
++        result = self.run_launcher("--check-only")
++        self.assertNotEqual(result.returncode, 0)
++        self.assertFalse(any("submodule" in c for c in self.recorded()))
++
++    def test_build_failure_creates_no_named_candidate(self):
++        self.idf_tool(failure=True)
++        result = self.run_launcher()
++        self.assertNotEqual(result.returncode, 0)
++        self.assertFalse(list(self.root.rglob("NeonTide-Axe-*.bin")))
++
++    def test_success_uses_isolated_config_and_writes_receipt(self):
++        result = self.run_launcher()
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        build = self.root / "build/neontide-0.1.0-exp"
++        receipt = json.loads((build / "neontide-build-receipt.json").read_text())
++        self.assertEqual(receipt["upstream_commit"], BASE)
++        self.assertEqual(receipt["target"], "esp32s3")
++        self.assertEqual(receipt["bytes"], len(b"SIMULATED BUILD OUTPUT, NOT FIRMWARE"))
++        self.assertFalse((self.root / "sdkconfig").exists())
++        calls = self.recorded()
++        build_call = next(c for c in calls if c[0] == "idf.py" and c[-1] == "build")
++        self.assertIn("SDKCONFIG=" + str(build / "sdkconfig"), build_call)
++        self.assertFalse(any("flash" in c or "set-target" in c or "clean" in c for c in calls))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/neontide-tests/test_midstates.py b/tools/neontide-tests/test_midstates.py
+new file mode 100644
+--- /dev/null
++++ b/tools/neontide-tests/test_midstates.py
+@@ -0,0 +1,291 @@
++#!/usr/bin/env python3
++"""Host differential check of the real job-generation code against a source ZIP.
++
++Compiles mining.c and utils.c directly; extracts the three unchanged function
++bodies that generate jobs and BM1370_send_work into a minimal host harness.
++The PSA SHA-256 backend is adapted to Python hashlib. Hardware, RTOS scheduling,
++and network behavior are not modeled or claimed to have been tested.
++
++Usage: python3 tools/neontide-tests/test_midstates.py --baseline-zip SOURCE.zip
++"""
++import argparse
++import ctypes
++import hashlib
++import json
++import os
++from pathlib import Path
++import random
++import re
++import shlex
++import subprocess
++import tempfile
++import zipfile
++
++
++def function(text, name):
++    match = re.search(r"^(?:static\s+)?(?:void|int|double)\s+" + name + r"\s*\([^;]*?\)\s*\{", text, re.M)
++    if not match:
++        raise ValueError("Function definition not found: " + name)
++    # Source sections used here contain no braces inside string literals.
++    start = text.index("{", match.start())
++    depth = 1
++    i = start + 1
++    while depth:
++        depth += (text[i] == "{") - (text[i] == "}")
++        i += 1
++    return text[match.start():i]
++
++
++STUBS = {
++    "esp_transport.h": "typedef void *esp_transport_handle_t;\n",
++    "esp_psram.h": "#include <stdbool.h>\nstatic inline bool esp_psram_is_initialized(void) { return false; }\n",
++    "esp_heap_caps.h": "#include <stdlib.h>\n#define MALLOC_CAP_SPIRAM 0\n#define heap_caps_malloc(n,c) malloc(n)\n",
++    "psa/crypto.h": """#include <stddef.h>
++#include <stdint.h>
++typedef int psa_status_t;
++#define PSA_ALG_SHA_256 1
++#define PSA_SUCCESS 0
++int host_psa_hash_compute(int alg, const uint8_t *p, size_t n, uint8_t *out, size_t cap, size_t *len);
++#define psa_hash_compute host_psa_hash_compute
++""",
++}
++
++PREAMBLE = r'''
++#include <assert.h>
++#include <inttypes.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <pthread.h>
++#include "mining.h"
++#include "stratum_api.h"
++#include "sv2_protocol.h"
++#include "utils.h"
++#define ESP_LOGE(...) ((void)0)
++#define ESP_LOGW(...) ((void)0)
++#define ESP_LOGI(...) ((void)0)
++#define MAX_EXTRANONCE2_LEN 32
++#define MAX_EXTRANONCE2_STR 65
++#define TYPE_JOB 0x20
++#define GROUP_SINGLE 0
++#define CMD_WRITE 1
++#define BM1370_DEBUG_WORK false
++#define BM1370_DEBUG_JOBS false
++enum { BM1397, BM1366, BM1368, BM1370, BM1373 };
++typedef struct GlobalState {
++    struct { struct { struct { int id; } asic; } family; } DEVICE_CONFIG;
++    uint32_t version_mask;
++    uint32_t extranonce_2_len;
++    char *extranonce_str;
++    bool ASIC_initalized;
++    sv2_conn_t *sv2_conn;
++    struct { bm_job *active_jobs[128]; } ASIC_TASK_MODULE;
++    uint8_t valid_jobs[128];
++    pthread_mutex_t valid_jobs_lock;
++} GlobalState;
++typedef void (*hash_fn)(const uint8_t *, size_t, uint8_t *);
++static hash_fn python_hash;
++static uint8_t last_header[80];
++static unsigned midstate_calls;
++static uint8_t packet[128];
++static size_t packet_len;
++static bm_job *generated;
++static uint8_t id;
++void set_hash_callback(hash_fn fn) { python_hash = fn; }
++int host_psa_hash_compute(int alg, const uint8_t *p, size_t n, uint8_t *out, size_t cap, size_t *len) {
++    (void)alg; assert(cap >= 32 && python_hash);
++    if (n == 80) memcpy(last_header, p, 80);
++    python_hash(p, n, out); *len = 32; return 0;
++}
++void real_midstate_sha256_bin(const uint8_t *, size_t, uint8_t *);
++void midstate_sha256_bin(const uint8_t *p, size_t n, uint8_t *out) {
++    ++midstate_calls; real_midstate_sha256_bin(p, n, out);
++}
++static void _send_BM1370(uint8_t header, const uint8_t *data, uint8_t n, bool debug) {
++    (void)header; (void)debug; assert(n <= sizeof(packet));
++    memcpy(packet, data, n); packet_len = n;
++}
++'''
++
++HARNESS = r'''
++static void ASIC_send_work(GlobalState *state, bm_job *job) {
++    generated = job;
++    BM1370_send_work(state, job);
++}
++// GENERATORS
++
++int run_case(int protocol, int asic, uint32_t mask, uint32_t version,
++             uint64_t counter, uint32_t nonce, int extranonce_len, int branches,
++             const uint8_t *blob, char *out, size_t out_cap) {
++    GlobalState state = {0}; sv2_conn_t conn = {0};
++    state.DEVICE_CONFIG.family.asic.id = asic;
++    state.version_mask = mask; state.extranonce_2_len = extranonce_len;
++    state.extranonce_str = "c0ffee"; state.ASIC_initalized = true; state.sv2_conn = &conn;
++    conn.extranonce_size = extranonce_len; conn.extranonce_prefix_len = 3;
++    memcpy(conn.extranonce_prefix, "\xc0\xff\xee", 3);
++    pthread_mutex_init(&state.valid_jobs_lock, NULL);
++    generated = NULL; packet_len = 0; midstate_calls = 0; id = 0;
++    char previous[65]; bin2hex(blob, 32, previous, sizeof(previous));
++    mining_notify notify = {.job_id = "test-job", .prev_block_hash = previous,
++        .coinbase_1 = "01000000", .coinbase_2 = "ffffffff",
++        .merkle_branches = (uint8_t *)(blob + 32), .n_merkle_branches = branches,
++        .version = version, .target = 0x1d00ffff, .ntime = 0x495fab29, .clean_jobs = true};
++#ifdef HOST_NEW
++    notify.v1_session_epoch = UINT64_C(0x123456789abcdef0);
++    notify.v1_pool_index = 7;
++#endif
++    sv2_job_t standard = {.job_id = 123456, .version = version, .ntime = 0x495fab29,
++        .nbits = 0x1d00ffff, .clean_jobs = true};
++    memcpy(standard.prev_hash, blob, 32); memcpy(standard.merkle_root, blob + 32, 32);
++    uint8_t prefix[] = {1,0,0,0}, suffix[] = {255,255,255,255};
++    sv2_ext_job_t extended = {.job_id = 987654, .version = version, .ntime = 0x495fab29,
++        .nbits = 0x1d00ffff, .clean_jobs = true, .coinbase_prefix = prefix,
++        .coinbase_prefix_len = 4, .coinbase_suffix = suffix, .coinbase_suffix_len = 4,
++        .merkle_path_count = branches, .version_rolling_allowed = true};
++    memcpy(extended.prev_hash, blob, 32); memcpy(extended.merkle_path, blob + 32, branches * 32);
++    if (protocol == 0) generate_work(&state, &notify, counter, 4096.25);
++    else if (protocol == 1) generate_work_sv2(&state, &standard, 4096.25);
++    else generate_work_sv2_ext(&state, &extended, 4096.25, counter);
++    assert(generated && packet_len == 82);
++    double difficulty = test_nonce_value(generated, nonce, version ^ (mask & 0x2000));
++    char packet_hex[257], header_hex[161], midstate_hex[257];
++    bin2hex(packet, packet_len, packet_hex, sizeof(packet_hex));
++    bin2hex(last_header, 80, header_hex, sizeof(header_hex));
++    uint8_t ms[128]; memcpy(ms, generated->midstate, 32); memcpy(ms+32, generated->midstate1, 32);
++    memcpy(ms+64, generated->midstate2, 32); memcpy(ms+96, generated->midstate3, 32);
++    // For legacy one-midstate jobs the other three arrays are unspecified.
++    if (generated->num_midstates == 1) memset(ms+32, 0, 96);
++    bin2hex(ms, sizeof(ms), midstate_hex, sizeof(midstate_hex));
++    uint64_t epoch = 0; unsigned pool = 0;
++#ifdef HOST_NEW
++    epoch = generated->v1_session_epoch; pool = generated->v1_pool_index;
++#endif
++    int n = snprintf(out, out_cap,
++        "{\"packet\":\"%s\",\"header\":\"%s\",\"midstates\":\"%s\","
++        "\"midstate_count\":%u,\"calls\":%u,\"difficulty\":%.17g,"
++        "\"job\":\"%s\",\"extranonce\":\"%s\",\"epoch\":%" PRIu64 ",\"pool\":%u}",
++        packet_hex, header_hex, midstate_hex, generated->num_midstates, midstate_calls,
++        difficulty, generated->jobid, generated->extranonce2, epoch, pool);
++    free_bm_job(generated); pthread_mutex_destroy(&state.valid_jobs_lock);
++    return n;
++}
++'''
++
++
++def compile_library(root, temp, compiler, new):
++    temp.mkdir()
++    for name, body in STUBS.items():
++        p = temp / name
++        p.parent.mkdir(parents=True, exist_ok=True)
++        p.write_text(body)
++    header = (root / "components/asic/include/bm1370.h").read_text()
++    packet_struct = header[header.index("typedef struct __attribute__"):header.index("} BM1370_job;") + len("} BM1370_job;")]
++    jobs = (root / "main/tasks/create_jobs_task.c").read_text()
++    generators = "\n".join(function(jobs, n) for n in ("generate_work", "generate_work_sv2", "generate_work_sv2_ext"))
++    driver = function((root / "components/asic/bm1370.c").read_text(), "BM1370_send_work")
++    harness = temp / "harness.c"
++    harness.write_text(PREAMBLE + packet_struct + "\n" + driver + HARNESS.replace("// GENERATORS", generators))
++    includes = ["-I" + str(temp), "-I" + str(root / "components/stratum/include"),
++                "-I" + str(root / "components/stratum_v2/include")]
++    common = compiler + ["-std=gnu11", "-O2", "-fPIC", "-fno-strict-aliasing", "-include", "stdlib.h", "-include", "stdbool.h"] + includes
++    utils_obj = temp / "utils.o"
++    subprocess.run(common + ["-Dmidstate_sha256_bin=real_midstate_sha256_bin", "-c", str(root / "components/stratum/utils.c"), "-o", str(utils_obj)], check=True, capture_output=True, text=True)
++    library = temp / "jobs.so"
++    subprocess.run(common + (["-DHOST_NEW"] if new else []) + ["-shared", str(root / "components/stratum/mining.c"), str(harness), str(utils_obj), "-pthread", "-lm", "-o", str(library)], check=True, capture_output=True, text=True)
++    lib = ctypes.CDLL(str(library))
++    callback_type = ctypes.CFUNCTYPE(None, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8))
++
++    def sha(p, n, out):
++        ctypes.memmove(out, hashlib.sha256(ctypes.string_at(p, n)).digest(), 32)
++
++    cb = callback_type(sha)
++    lib.set_hash_callback(cb)
++    lib._hash_callback_keepalive = cb
++    lib.run_case.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32,
++                            ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
++                            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
++    return lib
++
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument("--baseline-zip", type=Path, required=True)
++    p.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[2])
++    p.add_argument("--output", type=Path)
++    a = p.parse_args()
++    compiler = shlex.split(os.environ.get("CC", "cc"))
++    random_source = random.Random(6021370)
++    cases = 0
++    saved_calls = 0
++    with tempfile.TemporaryDirectory(prefix="neontide-midstate-") as d:
++        base = Path(d)
++        original = base / "original"
++        original.mkdir()
++        with zipfile.ZipFile(a.baseline_zip) as z:
++            if z.comment != b"d212a0f948cb3ffd90c7ca9572e9b2cf2d865d80":
++                raise SystemExit("Expected the supplied v2.15.4 source archive")
++            # Materialize only regular source files needed for this host check.
++            for i in z.infolist():
++                name = Path(i.filename)
++                if name.is_absolute() or ".." in name.parts:
++                    raise SystemExit("Unsafe ZIP member")
++                if name.suffix in (".c", ".h") and not i.is_dir():
++                    q = original / name
++                    q.parent.mkdir(parents=True, exist_ok=True)
++                    q.write_bytes(z.read(i))
++        old = compile_library(original, base / "old-build", compiler, False)
++        new = compile_library(a.source_root.resolve(), base / "new-build", compiler, True)
++        for protocol in range(3):
++            for asic in range(5):
++                for mask in (0, 0x2000, 0x1fffe000, 0x0000a000):
++                    for i in range(32):
++                        blob = ctypes.create_string_buffer(bytes(random_source.randrange(256) for _ in range(128)))
++                        version = random_source.getrandbits(32)
++                        nonce = (0, 1, 0x7fffffff, 0xffffffff)[i % 4]
++                        counter = (0, 1, 0xffffffff, 0x100000000, 0xffffffffffffffff)[i % 5]
++                        en_len = (1, 4, 8, 16, 32)[i % 5]
++                        outputs = []
++                        for lib in (old, new):
++                            buf = ctypes.create_string_buffer(2048)
++                            n = lib.run_case(protocol, asic, mask, version, counter, nonce, en_len, i % 4, blob, buf, len(buf))
++                            assert 0 < n < len(buf)
++                            outputs.append(json.loads(buf.value))
++                        before, after = outputs
++                        for field in ("packet", "header", "difficulty", "job", "extranonce"):
++                            assert before[field] == after[field], (protocol, asic, mask, i, field)
++                        # Independent SHA-256d difficulty reference for the exact
++                        # 80-byte header assembled by the real verification code.
++                        h = bytes.fromhex(after["header"])
++                        value = int.from_bytes(hashlib.sha256(hashlib.sha256(h).digest()).digest(), "little")
++                        reference = float(0xffff << 208) / value
++                        assert abs(after["difficulty"] / reference - 1) < 1e-14
++                        assert after["epoch"] == (0x123456789abcdef0 if protocol == 0 else 0)
++                        assert after["pool"] == (7 if protocol == 0 else 0)
++                        if asic == 3:  # BM1370 enum from actual device_config.h
++                            assert after["calls"] == 0 and after["midstate_count"] == 0
++                            assert after["midstates"] == "00" * 128
++                            saved_calls += before["calls"]
++                        else:
++                            for field in ("midstates", "midstate_count", "calls"):
++                                assert before[field] == after[field], (protocol, asic, mask, i, field)
++                        cases += 1
++    report = {"status": "passed", "cases": cases, "protocols": ["V1", "V2 standard", "V2 extended"],
++              "asic_models": ["BM1397", "BM1366", "BM1368", "BM1370", "BM1373"],
++              "bm1370_midstate_calls_removed_in_cases": saved_calls,
++              "baseline_commit": "d212a0f948cb3ffd90c7ca9572e9b2cf2d865d80",
++              "checks": ["actual BM1370 packet body unchanged", "actual header and share difficulty unchanged",
++                         "non-BM1370 used midstates unchanged", "session metadata propagation", "zero optional fields"],
++              "limits": "Host-isolated job functions only; no ESP-IDF firmware build, hardware throughput, network, or RTOS validation."}
++    print(json.dumps(report, indent=2))
++    if a.output:
++        a.output.write_text(json.dumps(report, indent=2) + "\n")
++
++
++if __name__ == "__main__":
++    try:
++        main()
++    except subprocess.CalledProcessError as exc:
++        raise SystemExit(exc.stderr or str(exc))
+diff --git a/tools/neontide-tests/test_result_integration.py b/tools/neontide-tests/test_result_integration.py
+new file mode 100644
+--- /dev/null
++++ b/tools/neontide-tests/test_result_integration.py
+@@ -0,0 +1,181 @@
++#!/usr/bin/env python3
++"""Focused host check of ASIC_result_task routing, priority and snapshot ownership.
++
++The actual result-task function body and block_target.c are compiled. Hardware,
++hash calculation and network APIs are stubbed to inject the relevant conditions;
++this is not a full firmware build or concurrency test. Run alongside the real
++hash/packet differential check in test_midstates.py.
++"""
++import argparse
++from pathlib import Path
++import os
++import shlex
++import subprocess
++import tempfile
++from test_midstates import function
++
++
++PREFIX = r'''
++#include <assert.h>
++#include <errno.h>
++#include <inttypes.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <setjmp.h>
++#include <pthread.h>
++#include "mining.h"
++#include "sv2_protocol.h"
++#include "block_target.h"
++#define ESP_LOGE(...) ((void)0)
++#define ESP_LOGW(...) ((void)0)
++#define ESP_LOGI(...) ((void)0)
++#define portTICK_PERIOD_MS 1
++#define REGISTER_INVALID 0
++#define STRATUM_PROTOCOL_V1 0
++#define STRATUM_PROTOCOL_V2 1
++typedef struct {
++    uint8_t job_id, asic_nr, core_id, small_core_id;
++    uint32_t nonce, rolled_version, value;
++    int register_type;
++    uint64_t timestamp_us;
++} task_result;
++typedef struct GlobalState {
++    bool ASIC_initalized;
++    struct { bm_job *active_jobs[128]; } ASIC_TASK_MODULE;
++    uint8_t valid_jobs[128];
++    pthread_mutex_t valid_jobs_lock;
++    struct { bool is_active; } SELF_TEST_MODULE;
++    struct { int scoreboard; } SYSTEM_MODULE;
++    int stratum_protocol;
++    sv2_conn_t *sv2_conn;
++} GlobalState;
++static jmp_buf finished;
++static task_result result;
++static int reads, recorded, tx_v1, tx_standard, tx_extended, scored, notified, registers;
++static bool priority;
++static double injected_diff;
++static uint8_t injected_hash[32];
++static int alloc_call, fail_at, live_allocations;
++static void *owned[2];
++static uint64_t sent_epoch;
++static uint16_t sent_pool;
++static const char *source_job, *source_extra;
++static void vTaskDelay(int ticks) {(void)ticks;}
++static task_result *ASIC_process_work(GlobalState *state) {
++    (void)state; if (reads++) longjmp(finished, 1); return &result;
++}
++static void hashrate_monitor_register_read(GlobalState *s, int t, uint8_t a, uint32_t v, uint64_t ts) {
++    (void)s; (void)t; (void)a; (void)v; (void)ts; ++registers;
++}
++static char *host_strdup(const char *s) {
++    if (++alloc_call == fail_at) return NULL;
++    char *copy = strdup(s); assert(copy);
++    for (int i=0; i<2; ++i) if (!owned[i]) {owned[i]=copy; ++live_allocations; return copy;}
++    abort();
++}
++static void host_free(void *p) {
++    if (!p) return;
++    for (int i=0; i<2; ++i) if (owned[i] == p) {owned[i]=NULL; --live_allocations; free(p); return;}
++    // Any attempted free of the source job's strings is a failure.
++    abort();
++}
++void hash_bm_job(const bm_job *job, uint32_t nonce, uint32_t version, uint8_t hash[32]) {
++    (void)nonce; (void)version; assert(job->jobid != source_job && job->extranonce2 != source_extra);
++    memcpy(hash, injected_hash, 32);
++}
++double hash_to_pdiff(const uint8_t hash[32]) {(void)hash; return injected_diff;}
++static void self_test_record_nonce(GlobalState *s, double d) {(void)s; assert(d == injected_diff); ++recorded;}
++static void stratum_tx_submit(GlobalState *s, const bm_job *job, uint32_t n, uint32_t v, uint64_t ts, bool b) {
++    (void)s;(void)n;(void)v;(void)ts; ++tx_v1; priority=b;
++    sent_epoch=job->v1_session_epoch; sent_pool=job->v1_pool_index;
++    assert(job->jobid != source_job && !strcmp(job->jobid, source_job));
++}
++static bool stratum_v2_is_extended_channel(GlobalState *s) {return s->sv2_conn && s->sv2_conn->channel_type == SV2_CHANNEL_EXTENDED;}
++static int stratum_v2_submit_share(GlobalState *s, uint32_t job, uint32_t n, uint32_t ts, uint32_t v) {
++    (void)s;(void)n;(void)ts;(void)v; assert(job == 12345); ++tx_standard; return 0;
++}
++static int stratum_v2_submit_share_extended(GlobalState *s, uint32_t job, uint32_t n, uint32_t ts, uint32_t v, uint8_t *en, uint8_t len) {
++    (void)s;(void)n;(void)ts;(void)v; assert(job == 12345 && len == 4 && en[0] == 0xde && en[3] == 0xef);
++    ++tx_extended; return 0;
++}
++static size_t hex2bin(const char *s, uint8_t *d, size_t n) {
++    for(size_t i=0;i<n;++i) {unsigned byte; assert(sscanf(s+2*i,"%2x",&byte)==1);d[i]=byte;}return n;
++}
++static void SYSTEM_notify_found_nonce(GlobalState *s,double d,uint32_t t) {(void)s;(void)d;(void)t;++notified;}
++static void scoreboard_add(int *s,double d,const char *j,const char *e,uint32_t t,uint32_t n,uint32_t v) {
++    (void)s;(void)d;(void)t;(void)n;(void)v; assert(!strcmp(j,source_job) && !strcmp(e,source_extra));++scored;
++}
++#define strdup host_strdup
++#define free host_free
++'''
++
++SUFFIX = r'''
++#undef strdup
++#undef free
++static void run_case(int scenario) {
++    GlobalState state = {0}; sv2_conn_t conn = {0};
++    bm_job job = {.version=0x20000000, .target=0x1d00ffff, .pool_diff=100,
++        .jobid="12345", .extranonce2="deadbeef", .v1_session_epoch=123, .v1_pool_index=7};
++    result=(task_result){.job_id=24,.nonce=42,.rolled_version=0x20002000,.timestamp_us=1000};
++    state.ASIC_initalized=true; state.valid_jobs[24]=1; state.ASIC_TASK_MODULE.active_jobs[24]=&job;
++    state.sv2_conn=&conn; conn.extranonce_size=4; conn.channel_type=SV2_CHANNEL_STANDARD;
++    pthread_mutex_init(&state.valid_jobs_lock, NULL);
++    reads=recorded=tx_v1=tx_standard=tx_extended=scored=notified=registers=0;
++    alloc_call=fail_at=live_allocations=0; memset(owned,0,sizeof(owned));
++    priority=false; sent_epoch=0; sent_pool=0;
++    injected_diff=100; memset(injected_hash,255,32);
++    switch(scenario) {
++        case 0: break; // ordinary V1 share
++        case 1: state.stratum_protocol=STRATUM_PROTOCOL_V2;break; // delayed V1 stays V1
++        case 2: job.v1_session_epoch=0;break; // V2 result may not enter V1
++        case 3: job.v1_session_epoch=0;state.stratum_protocol=STRATUM_PROTOCOL_V2;break;
++        case 4: job.v1_session_epoch=0;state.stratum_protocol=STRATUM_PROTOCOL_V2;conn.channel_type=SV2_CHANNEL_EXTENDED;break;
++        case 5: state.SELF_TEST_MODULE.is_active=true;job.v1_session_epoch=0;break;
++        case 6: fail_at=1;break;
++        case 7: fail_at=2;break;
++        case 8: injected_diff=1;break; // below pool and block targets
++        case 9: injected_diff=1;memset(injected_hash,0,32);break; // block despite pool threshold
++        case 10: state.valid_jobs[24]=0;break;
++        case 11: result.register_type=1;break;
++        case 12: job.jobid=NULL;break;
++        default: abort();
++    }
++    source_job=job.jobid; source_extra=job.extranonce2;
++    if(!setjmp(finished)) ASIC_result_task(&state);
++    assert(live_allocations==0 && job.jobid==source_job && job.extranonce2==source_extra);
++    if(scenario==0 || scenario==1 || scenario==9) {
++        assert(tx_v1==1 && sent_epoch==123 && sent_pool==7);
++        assert(priority==(scenario==9));
++    } else assert(tx_v1==0);
++    assert(tx_standard==(scenario==3)); assert(tx_extended==(scenario==4));
++    assert(recorded==(scenario==5)); assert(registers==(scenario==11));
++    bool completed=scenario==0||scenario==1||scenario==2||scenario==3||scenario==4||scenario==8||scenario==9;
++    assert(scored==completed && notified==completed);
++    pthread_mutex_destroy(&state.valid_jobs_lock);
++}
++int main(void) {
++    for(int i=0;i<13;++i) run_case(i);
++    puts("PASS: 13 result-task routing, exact-candidate priority, self-test, and snapshot-ownership cases");
++}
++'''
++
++
++def main():
++    p=argparse.ArgumentParser(description=__doc__)
++    p.add_argument("--source-root",type=Path,default=Path(__file__).resolve().parents[2])
++    p.add_argument("--sanitize",action="store_true")
++    a=p.parse_args();root=a.source_root.resolve()
++    with tempfile.TemporaryDirectory(prefix="neontide-result-") as d:
++        temp=Path(d);source=temp/"result-host.c";exe=temp/"result-host"
++        source.write_text(PREFIX+function((root/"main/tasks/asic_result_task.c").read_text(),"ASIC_result_task")+SUFFIX)
++        cc=shlex.split(os.environ.get("CC","cc"))
++        flags=["-std=gnu11","-O1","-g","-pthread","-I"+str(root/"components/stratum/include"),"-I"+str(root/"components/stratum_v2/include")]
++        if a.sanitize:flags += ["-fsanitize=address,undefined","-fno-omit-frame-pointer"]
++        subprocess.run(cc+flags+[str(source),str(root/"components/stratum/block_target.c"),"-o",str(exe)],check=True)
++        subprocess.run([str(exe)],check=True)
++
++
++if __name__=="__main__":main()
+diff --git a/tools/neontide-tests/test_tx_queue.py b/tools/neontide-tests/test_tx_queue.py
+new file mode 100644
+--- /dev/null
++++ b/tools/neontide-tests/test_tx_queue.py
+@@ -0,0 +1,288 @@
++#!/usr/bin/env python3
++"""Exercise the actual queue C implementation with deterministic RTOS stubs.
++
++Checks queue ownership, overload handling, initialization failures, and the
++candidate bypass. These are host checks, not a firmware or hardware benchmark.
++"""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[2]
++HEADERS = {
++    "freertos/FreeRTOS.h": r'''
++#pragma once
++#include <stdint.h>
++#include <stdbool.h>
++typedef int BaseType_t;
++typedef unsigned UBaseType_t;
++typedef unsigned TickType_t;
++typedef int portMUX_TYPE;
++#define portMUX_INITIALIZER_UNLOCKED 0
++#define taskENTER_CRITICAL(x) ((void)(x))
++#define taskEXIT_CRITICAL(x) ((void)(x))
++#define pdTRUE 1
++#define pdFALSE 0
++#define pdPASS 1
++#define pdFAIL 0
++#define pdMS_TO_TICKS(x) (x)
++#define portMAX_DELAY 0xffffffffU
++''',
++    "freertos/queue.h": r'''
++#pragma once
++#include "FreeRTOS.h"
++typedef struct FakeQueue *QueueHandle_t;
++QueueHandle_t xQueueCreate(UBaseType_t, UBaseType_t);
++void vQueueDelete(QueueHandle_t);
++BaseType_t xQueueSend(QueueHandle_t, const void *, TickType_t);
++BaseType_t xQueueReceive(QueueHandle_t, void *, TickType_t);
++UBaseType_t uxQueueMessagesWaiting(QueueHandle_t);
++''',
++    "freertos/task.h": r'''
++#pragma once
++#include "FreeRTOS.h"
++BaseType_t xTaskCreate(void (*)(void *), const char *, unsigned, void *, UBaseType_t, void *);
++void vTaskDelay(TickType_t);
++''',
++    "esp_log.h": r'''
++#pragma once
++void test_log(const char *, const char *, ...);
++#define ESP_LOGI(...) test_log(__VA_ARGS__)
++#define ESP_LOGW(...) test_log(__VA_ARGS__)
++''',
++    "esp_timer.h": r'''
++#pragma once
++#include <stdint.h>
++int64_t esp_timer_get_time(void);
++''',
++    "global_state.h": r'''
++#pragma once
++typedef struct GlobalState {
++    struct { float process_time; } SYSTEM_MODULE;
++} GlobalState;
++''',
++}
++
++PREFIX = r'''
++#include <assert.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include <string.h>
++#include <stdbool.h>
++#include "freertos/FreeRTOS.h"
++#include "freertos/queue.h"
++#include "global_state.h"
++static int copy_calls, fail_copy_call;
++static char *test_strdup(const char *s) {
++    if (++copy_calls == fail_copy_call) return NULL;
++    size_t length = strlen(s) + 1;
++    char *copy = malloc(length);
++    assert(copy); memcpy(copy, s, length); return copy;
++}
++#define strdup test_strdup
++'''
++
++SUFFIX = r'''
++#undef strdup
++struct FakeQueue { size_t cap, item_size, count, head; unsigned char *items; };
++static bool fail_queue, fail_task;
++static int queue_deletes, dispatch_count;
++static int dispatch_result = 100;
++static int dispatch_sequence[4], dispatch_sequence_count, dispatch_sequence_index;
++static int readiness_waits;
++static int64_t test_now_us = 20000;
++static uint64_t observed_epoch;
++static uint16_t observed_pool;
++static uint32_t observed_nonce;
++static char observed_job[128], observed_extra[128];
++static GlobalState *expected_state;
++
++void test_log(const char *tag, const char *fmt, ...) { (void)tag; (void)fmt; }
++int64_t esp_timer_get_time(void) { return test_now_us; }
++void vTaskDelay(TickType_t time) {
++    assert(time == pdMS_TO_TICKS(10));
++    readiness_waits++;
++    test_now_us += (int64_t)time * 1000;
++}
++QueueHandle_t xQueueCreate(UBaseType_t count, UBaseType_t size) {
++    if (fail_queue) return NULL;
++    QueueHandle_t q = calloc(1, sizeof(*q)); assert(q);
++    q->cap = count; q->item_size = size;
++    q->items = calloc(count, size); assert(q->items); return q;
++}
++void vQueueDelete(QueueHandle_t q) { queue_deletes++; free(q->items); free(q); }
++BaseType_t xQueueSend(QueueHandle_t q, const void *item, TickType_t timeout) {
++    assert(timeout == 0);
++    if (q->count == q->cap) return pdFALSE;
++    size_t tail = (q->head + q->count) % q->cap;
++    memcpy(q->items + tail * q->item_size, item, q->item_size);
++    q->count++; return pdTRUE;
++}
++BaseType_t xQueueReceive(QueueHandle_t q, void *item, TickType_t timeout) {
++    (void)timeout;
++    if (!q->count) return pdFALSE;
++    memcpy(item, q->items + q->head * q->item_size, q->item_size);
++    q->head = (q->head + 1) % q->cap; q->count--; return pdTRUE;
++}
++UBaseType_t uxQueueMessagesWaiting(QueueHandle_t q) { return (UBaseType_t)q->count; }
++BaseType_t xTaskCreate(void (*entry)(void *), const char *name, unsigned stack,
++                      void *arg, UBaseType_t priority, void *handle) {
++    assert(entry && name && stack > 0 && arg == expected_state && priority == 16);
++    (void)handle; return fail_task ? pdFAIL : pdPASS;
++}
++int stratum_v1_dispatch_share(GlobalState *state, uint64_t epoch,
++                             uint16_t pool, const char *job, const char *extra,
++                             uint32_t ntime, uint32_t nonce, uint32_t version,
++                             uint64_t *sent_time) {
++    assert(state == expected_state && ntime == 9 && version == 3);
++    assert(job && extra);
++    observed_epoch = epoch; observed_pool = pool; observed_nonce = nonce;
++    snprintf(observed_job, sizeof(observed_job), "%s", job);
++    snprintf(observed_extra, sizeof(observed_extra), "%s", extra);
++    int result = dispatch_sequence_index < dispatch_sequence_count
++                     ? dispatch_sequence[dispatch_sequence_index++] : dispatch_result;
++    dispatch_count++; *sent_time = result > 0 ? (uint64_t)test_now_us : 0;
++    return result;
++}
++static bm_job snapshot(char *job, char *extra) {
++    bm_job s = {0}; s.v1_session_epoch = 5; s.v1_pool_index = 2;
++    s.jobid = job; s.extranonce2 = extra; s.ntime = 9; return s;
++}
++static void drain_one(GlobalState *state) {
++    share_tx_item item;
++    assert(xQueueReceive(tx_queue, &item, 0) == pdTRUE);
++    dispatch_item(state, &item); release_item(&item);
++}
++static void cleanup_queue(GlobalState *state) {
++    if (tx_queue) {
++        while (uxQueueMessagesWaiting(tx_queue)) drain_one(state);
++        vQueueDelete(tx_queue); tx_queue = NULL;
++    }
++    memset(&stats, 0, sizeof(stats)); priority_waiters = 0;
++    dispatch_count = 0; fail_queue = fail_task = false;
++    copy_calls = fail_copy_call = 0;
++    dispatch_sequence_count = dispatch_sequence_index = readiness_waits = 0;
++    dispatch_result = 100; test_now_us = 20000;
++}
++int main(void) {
++    GlobalState state = {0}; expected_state = &state;
++    char job[] = "job-A", extra[] = "extra-A";
++    bm_job s = snapshot(job, extra);
++
++    fail_queue = true;
++    assert(!stratum_tx_init(&state) && tx_queue == NULL);
++    stratum_tx_submit(&state, &s, 7, 3, 10000, false);
++    assert(dispatch_count == 1 && s.jobid == job && s.extranonce2 == extra);
++    assert(stats.synchronous == 1);
++
++    cleanup_queue(&state); fail_task = true; int before = queue_deletes;
++    assert(!stratum_tx_init(&state) && tx_queue == NULL && queue_deletes == before + 1);
++    stratum_tx_submit(&state, &s, 7, 3, 10000, false);
++    assert(dispatch_count == 1 && s.jobid == job);
++
++    cleanup_queue(&state);
++    assert(stratum_tx_init(&state) && stratum_tx_init(&state));
++    stratum_tx_submit(&state, &s, 7, 3, 10000, false);
++    assert(dispatch_count == 0 && uxQueueMessagesWaiting(tx_queue) == 1);
++    assert(s.jobid == job && s.extranonce2 == extra);
++    memcpy(job, "job-B", sizeof(job)); memcpy(extra, "extra-B", sizeof(extra));
++    drain_one(&state);
++    assert(strcmp(observed_job, "job-A") == 0 && strcmp(observed_extra, "extra-A") == 0);
++    assert(observed_epoch == 5 && observed_pool == 2 && observed_nonce == 7);
++    assert(state.SYSTEM_MODULE.process_time == 10.0f);
++
++    cleanup_queue(&state); assert(stratum_tx_init(&state));
++    for (unsigned i = 0; i < SHARE_TX_QUEUE_LENGTH; i++)
++        stratum_tx_submit(&state, &s, i, 3, 10000, false);
++    assert(uxQueueMessagesWaiting(tx_queue) == SHARE_TX_QUEUE_LENGTH);
++    stratum_tx_submit(&state, &s, 99, 3, 10000, false);
++    assert(stats.full == 1 && dispatch_count == 0);
++    int copies_before = copy_calls;
++    stratum_tx_submit(&state, &s, 100, 3, 10000, true);
++    assert(dispatch_count == 1 && observed_nonce == 100 && stats.direct_blocks == 1);
++    assert(uxQueueMessagesWaiting(tx_queue) == SHARE_TX_QUEUE_LENGTH && copy_calls == copies_before);
++    assert(priority_waiters == 0 && s.jobid == job && s.extranonce2 == extra);
++
++    cleanup_queue(&state); assert(stratum_tx_init(&state));
++    fail_copy_call = 1;
++    stratum_tx_submit(&state, &s, 111, 3, 10000, false);
++    assert(dispatch_count == 1 && observed_nonce == 111 && uxQueueMessagesWaiting(tx_queue) == 0);
++    assert(s.jobid == job && s.extranonce2 == extra);
++    copy_calls = 0; fail_copy_call = 2;
++    stratum_tx_submit(&state, &s, 112, 3, 10000, false);
++    assert(dispatch_count == 2 && observed_nonce == 112 && uxQueueMessagesWaiting(tx_queue) == 0);
++
++    cleanup_queue(&state); assert(stratum_tx_init(&state));
++    dispatch_result = STRATUM_V1_TX_STALE;
++    stratum_tx_submit(&state, &s, 1, 3, 10000, false); drain_one(&state);
++    assert(stats.stale == 1 && stats.sent == 0);
++    dispatch_result = STRATUM_V1_TX_FAILED;
++    stratum_tx_submit(&state, &s, 2, 3, 10000, false); drain_one(&state);
++    assert(stats.failed == 1 && stats.sent == 0);
++
++    cleanup_queue(&state); assert(stratum_tx_init(&state));
++    dispatch_sequence[0] = STRATUM_V1_TX_NOT_READY;
++    dispatch_sequence[1] = STRATUM_V1_TX_NOT_READY;
++    dispatch_sequence[2] = 100; dispatch_sequence_count = 3;
++    stratum_tx_submit(&state, &s, 3, 3, 10000, false);
++    assert(dispatch_count == 0 && readiness_waits == 0);
++    drain_one(&state);
++    assert(dispatch_count == 3 && readiness_waits == 2 && stats.sent == 1);
++    assert(stats.stale == 0 && stats.failed == 0 && state.SYSTEM_MODULE.process_time == 30.0f);
++
++    cleanup_queue(&state); assert(stratum_tx_init(&state));
++    dispatch_sequence[0] = STRATUM_V1_TX_NOT_READY;
++    dispatch_sequence[1] = STRATUM_V1_TX_STALE; dispatch_sequence_count = 2;
++    stratum_tx_submit(&state, &s, 4, 3, 10000, false); drain_one(&state);
++    assert(dispatch_count == 2 && readiness_waits == 1 && stats.stale == 1 && stats.sent == 0);
++
++    cleanup_queue(&state); assert(stratum_tx_init(&state));
++    dispatch_result = STRATUM_V1_TX_NOT_READY;
++    stratum_tx_submit(&state, &s, 5, 3, 10000, false); drain_one(&state);
++    assert(readiness_waits == 500 && test_now_us == 5020000);
++    assert(stats.failed == 1 && stats.stale == 0 && stats.sent == 0);
++
++    cleanup_queue(&state); assert(stratum_tx_init(&state));
++    dispatch_sequence[0] = STRATUM_V1_TX_NOT_READY;
++    dispatch_sequence[1] = 100; dispatch_sequence_count = 2;
++    stratum_tx_submit(&state, &s, 6, 3, 10000, true);
++    assert(readiness_waits == 1 && stats.direct_blocks == 1 && stats.sent == 1);
++    assert(uxQueueMessagesWaiting(tx_queue) == 0 && priority_waiters == 0);
++    cleanup_queue(&state);
++    puts("PASS: actual TX queue: full queue block bypass, owned strings, failure fallback, authorization wait/reconnect/timeout, stale/failed dispatch counters.");
++    return 0;
++}
++'''
++
++
++def main():
++    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang")
++    if not cc:
++        raise SystemExit("C compiler unavailable; install the platform command-line tools.")
++    with tempfile.TemporaryDirectory(prefix="neontide-tx-check-") as tmp:
++        directory = Path(tmp)
++        for name, content in HEADERS.items():
++            path = directory / name
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_text(content)
++        source = directory / "queue_check.c"
++        binary = directory / "queue_check"
++        implementation = ROOT / "main/tasks/stratum_tx_task.c"
++        source.write_text(PREFIX + '\n#include "' + str(implementation) + '"\n' + SUFFIX)
++        subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
++                        "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
++                        "-I", str(directory), "-I", str(ROOT / "components/stratum/include"),
++                        str(source), "-o", str(binary)], check=True)
++        # LeakSanitizer cannot run under the executor's process tracing. Address
++        # and undefined-behavior checks remain enabled for ownership failures.
++        environment = dict(os.environ)
++        environment["ASAN_OPTIONS"] = environment.get("ASAN_OPTIONS", "") + ":detect_leaks=0"
++        subprocess.run([str(binary)], check=True, timeout=20, env=environment)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/neontide-tests/test_v1_session.py b/tools/neontide-tests/test_v1_session.py
+new file mode 100644
+--- /dev/null
++++ b/tools/neontide-tests/test_v1_session.py
+@@ -0,0 +1,238 @@
++#!/usr/bin/env python3
++"""Host checks for the real V1 dispatcher/write implementation, without hardware.
++
++Compile the actual edited function bodies with a deterministic transport double.
++This is not an ESP-IDF build or a TLS/network integration test.
++"""
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[2]
++
++
++def function(path, name):
++    source = (ROOT / path).read_text()
++    match = re.search(r"^(?:static )?(?:int|bool|void) " + re.escape(name) + r"\([^;]+?\)\s*\{", source, re.M)
++    if not match:
++        raise RuntimeError("Cannot locate real function " + name)
++    brace = source.index("{", match.start())
++    depth = 1
++    end = brace + 1
++    # Selected functions contain no unmatched braces inside string literals.
++    while depth:
++        depth += (source[end] == "{") - (source[end] == "}")
++        end += 1
++    return source[match.start():end]
++
++
++PREFIX = r'''
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++#include <errno.h>
++#include <inttypes.h>
++#include <pthread.h>
++#include <stdatomic.h>
++
++#define TRANSPORT_TIMEOUT_MS 5000
++#define BUFFER_SIZE 1024
++#define STRATUM_PROTOCOL_V1 0
++#define STRATUM_V1_TX_FAILED (-1)
++#define STRATUM_V1_TX_STALE (-2)
++#define STRATUM_V1_TX_NOT_READY (-3)
++#define taskENTER_CRITICAL(x) ((void)(x))
++#define taskEXIT_CRITICAL(x) ((void)(x))
++#define ESP_LOGE(...) ((void)0)
++#define portTICK_PERIOD_MS 1
++
++typedef struct FakeTransport { int alive; } *esp_transport_handle_t;
++typedef struct GlobalState {
++    pthread_mutex_t stratum_tx_lock;
++    uint64_t v1_session_epoch;
++    uint16_t v1_session_pool_index;
++    bool v1_session_ready;
++    int stratum_protocol;
++    int stratum_mux;
++    int send_uid;
++    esp_transport_handle_t transport;
++    struct { struct { const char *user; } pools[8]; } SYSTEM_MODULE;
++} GlobalState;
++
++static int64_t now_us;
++static int plan[8], costs_us[8], plan_count, calls, timeouts[8];
++static char transmitted[4096];
++static size_t transmitted_len;
++static int closes, destroys, cleaned, stamped;
++static uint64_t stamp;
++static bool block_write, writer_entered, release_writer;
++static pthread_mutex_t fake_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t fake_condition = PTHREAD_COND_INITIALIZER;
++
++static int64_t esp_timer_get_time(void) { return now_us; }
++static void debug_stratum_tx(const char *s) { (void)s; }
++static void stamp_tx(int uid, uint64_t ts) { assert(uid > 0); stamp = ts; stamped++; }
++static void SYSTEM_clean_jobs_queue(GlobalState *gs) { (void)gs; cleaned++; }
++static void vTaskDelay(int ticks) { (void)ticks; }
++static void esp_transport_close(esp_transport_handle_t transport) {
++    assert(transport && transport->alive); closes++;
++}
++static void esp_transport_destroy(esp_transport_handle_t transport) {
++    assert(transport && transport->alive); destroys++; transport->alive = 0;
++}
++static int esp_transport_write(esp_transport_handle_t transport, const char *data,
++                               int length, int timeout_ms) {
++    assert(transport && transport->alive);
++    assert(calls < 8);
++    assert(timeout_ms > 0 && timeout_ms <= TRANSPORT_TIMEOUT_MS);
++    timeouts[calls] = timeout_ms;
++    pthread_mutex_lock(&fake_lock);
++    if (block_write) {
++        writer_entered = true;
++        pthread_cond_broadcast(&fake_condition);
++        while (!release_writer) pthread_cond_wait(&fake_condition, &fake_lock);
++    }
++    pthread_mutex_unlock(&fake_lock);
++    int count = calls < plan_count ? plan[calls] : length;
++    if (count > length) count = length;
++    now_us += costs_us[calls];
++    calls++;
++    if (count > 0) {
++        assert(transmitted_len + (size_t)count < sizeof(transmitted));
++        memcpy(transmitted + transmitted_len, data, (size_t)count);
++        transmitted_len += (size_t)count;
++        transmitted[transmitted_len] = 0;
++    }
++    return count;
++}
++'''
++
++SUFFIX = r'''
++static void reset(GlobalState *gs, struct FakeTransport *transport) {
++    now_us = 1000; calls = 0; plan_count = 0; transmitted_len = 0;
++    closes = destroys = cleaned = stamped = 0; stamp = 0;
++    memset(plan, 0, sizeof(plan)); memset(costs_us, 0, sizeof(costs_us));
++    memset(timeouts, 0, sizeof(timeouts)); memset(transmitted, 0, sizeof(transmitted));
++    block_write = writer_entered = release_writer = false;
++    transport->alive = 1;
++    gs->v1_session_epoch = 7; gs->v1_session_pool_index = 1;
++    gs->v1_session_ready = true; gs->stratum_protocol = STRATUM_PROTOCOL_V1;
++    gs->send_uid = 10; gs->transport = transport;
++    gs->SYSTEM_MODULE.pools[0].user = "wrong-worker";
++    gs->SYSTEM_MODULE.pools[1].user = "correct-worker";
++}
++static int dispatch(GlobalState *gs, uint64_t epoch, uint16_t pool, uint64_t *ts) {
++    return stratum_v1_dispatch_share(gs, epoch, pool, "job3", "aa", 1, 2, 3, ts);
++}
++static atomic_int closer_started;
++static void *writer_thread(void *arg) {
++    uint64_t ts = 0;
++    assert(dispatch(arg, 7, 1, &ts) > 0);
++    return NULL;
++}
++static void *closer_thread(void *arg) {
++    atomic_store(&closer_started, 1);
++    stratum_v1_interrupt_connection(arg);
++    return NULL;
++}
++
++int main(void) {
++    GlobalState gs = {0}; struct FakeTransport transport = {1}; uint64_t ts;
++    assert(pthread_mutex_init(&gs.stratum_tx_lock, NULL) == 0);
++
++    reset(&gs, &transport); costs_us[0] = 1234;
++    assert(dispatch(&gs, 7, 1, &ts) == (int)strlen(transmitted));
++    assert(calls == 1 && strstr(transmitted, "correct-worker") && !strstr(transmitted, "wrong-worker"));
++    assert(strstr(transmitted, "\"00000001\",\"00000002\",\"00000003\""));
++    assert(ts == 2234 && stamp == ts && stamped == 1 && closes == 0);
++
++    reset(&gs, &transport); plan_count = 2; plan[0] = 3; plan[1] = 2;
++    costs_us[0] = 1000000; costs_us[1] = 1000000;
++    assert(dispatch(&gs, 7, 1, &ts) > 0);
++    assert(calls == 3 && timeouts[0] == 5000 && timeouts[1] == 4000 && timeouts[2] == 3000);
++    assert(transmitted[0] == '{' && transmitted[transmitted_len - 1] == '\n');
++    assert(ts == (uint64_t)now_us && stamped == 1);
++
++    reset(&gs, &transport); plan_count = 1; plan[0] = 0; ts = 999;
++    assert(dispatch(&gs, 7, 1, &ts) == STRATUM_V1_TX_FAILED);
++    assert(ts == 0 && stamped == 0 && closes == 1 && gs.v1_session_epoch == 8 && !gs.v1_session_ready);
++    assert(dispatch(&gs, 7, 1, &ts) == STRATUM_V1_TX_STALE && calls == 1);
++
++    reset(&gs, &transport); plan_count = 2; plan[0] = 4; plan[1] = -1;
++    assert(dispatch(&gs, 7, 1, &ts) == STRATUM_V1_TX_FAILED);
++    assert(transmitted_len == 4 && closes == 1 && stamped == 0 && ts == 0);
++
++    reset(&gs, &transport); plan_count = 2; plan[0] = 3; plan[1] = 3;
++    costs_us[0] = 3000000; costs_us[1] = 2000000;
++    assert(dispatch(&gs, 7, 1, &ts) == STRATUM_V1_TX_FAILED);
++    assert(calls == 2 && timeouts[1] == 2000 && errno == ETIMEDOUT && ts == 0);
++
++    reset(&gs, &transport); gs.v1_session_epoch = 8;
++    assert(dispatch(&gs, 7, 1, &ts) == STRATUM_V1_TX_STALE && calls == 0);
++    assert(dispatch(&gs, 8, 0, &ts) == STRATUM_V1_TX_STALE && calls == 0);
++    assert(dispatch(&gs, 0, 1, &ts) == STRATUM_V1_TX_STALE && calls == 0);
++    gs.v1_session_ready = false;
++    assert(dispatch(&gs, 8, 1, &ts) == STRATUM_V1_TX_NOT_READY && calls == 0 && ts == 0);
++    assert(dispatch(&gs, 7, 1, &ts) == STRATUM_V1_TX_STALE && calls == 0);
++    assert(dispatch(&gs, 8, 0, &ts) == STRATUM_V1_TX_STALE && calls == 0);
++    gs.v1_session_ready = true;
++    assert(dispatch(&gs, 8, 1, &ts) > 0 && calls == 1);
++    gs.stratum_protocol = 1;
++    assert(dispatch(&gs, 8, 1, &ts) == STRATUM_V1_TX_STALE && calls == 1);
++
++    reset(&gs, &transport); char oversized[1200]; memset(oversized, 'a', sizeof(oversized)-1); oversized[1199]=0;
++    assert(stratum_v1_dispatch_share(&gs, 7, 1, oversized, "aa", 1, 2, 3, &ts) == STRATUM_V1_TX_FAILED);
++    assert(calls == 0 && ts == 0 && stamped == 0);
++
++    reset(&gs, &transport); block_write = true; pthread_t writer, closer;
++    assert(pthread_create(&writer, NULL, writer_thread, &gs) == 0);
++    pthread_mutex_lock(&fake_lock);
++    while (!writer_entered) pthread_cond_wait(&fake_condition, &fake_lock);
++    pthread_mutex_unlock(&fake_lock);
++    assert(pthread_mutex_trylock(&gs.stratum_tx_lock) == EBUSY);
++    assert(pthread_create(&closer, NULL, closer_thread, &gs) == 0);
++    while (!atomic_load(&closer_started)) { }
++    pthread_mutex_lock(&fake_lock); release_writer = true; pthread_cond_broadcast(&fake_condition); pthread_mutex_unlock(&fake_lock);
++    assert(pthread_join(writer, NULL) == 0 && pthread_join(closer, NULL) == 0);
++    assert(closes == 1 && !gs.v1_session_ready && gs.v1_session_epoch == 8 && transport.alive);
++    stratum_v1_close_connection(&gs);
++    assert(gs.transport == NULL && destroys == 1 && !transport.alive && cleaned == 1);
++    assert(dispatch(&gs, 7, 1, &ts) == STRATUM_V1_TX_STALE);
++    pthread_mutex_destroy(&gs.stratum_tx_lock);
++    puts("PASS: actual V1 writer/dispatcher: complete and short writes, total deadline, failures, timestamps, session/pool/protocol guards, close/send lifetime serialization.");
++    return 0;
++}
++'''
++
++
++def main():
++    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang")
++    if not cc:
++        raise SystemExit("C compiler unavailable; install the platform command-line tools.")
++    functions = [
++        function("components/stratum/stratum_api.c", "stratum_v1_write_all"),
++        function("components/stratum/stratum_api.c", "STRATUM_V1_submit_share"),
++        function("main/tasks/stratum_v1_task.c", "stratum_get_next_uid"),
++        function("main/tasks/stratum_v1_task.c", "v1_connection_matches"),
++        function("main/tasks/stratum_v1_task.c", "stratum_v1_dispatch_share"),
++        function("main/tasks/stratum_v1_task.c", "stratum_v1_interrupt_connection"),
++        function("main/tasks/stratum_v1_task.c", "stratum_v1_close_connection"),
++    ]
++    with tempfile.TemporaryDirectory(prefix="neontide-v1-check-") as tmp:
++        source = Path(tmp) / "v1_check.c"
++        binary = Path(tmp) / "v1_check"
++        source.write_text(PREFIX + "\n".join(functions) + SUFFIX)
++        subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
++                        str(source), "-o", str(binary)], check=True)
++        subprocess.run([str(binary)], check=True, timeout=20)
++
++
++if __name__ == "__main__":
++    main()

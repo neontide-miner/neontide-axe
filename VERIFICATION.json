@@ -1,0 +1,59 @@
+{
+  "version": "neontide-0.1.0-exp",
+  "upstream_commit": "d212a0f948cb3ffd90c7ca9572e9b2cf2d865d80",
+  "source_archive_sha256": "6d3de6418af453eb8b775b7b9c19b678f7d44d1f10a34242c87e792352fe5e75",
+  "result": "Focused host checks passed; full firmware compilation and hardware test pending.",
+  "full_esp_idf_build": false,
+  "hardware_test": false,
+  "performance_advantage_demonstrated": false,
+  "checks": [
+    {
+      "name": "target",
+      "exit_code": 0,
+      "output": "{\"status\": \"pass\", \"comparisons\": 1690, \"coverage\": \"Genesis, exact target equality, little-endian order, negative/zero/overflow targets\"}\n"
+    },
+    {
+      "name": "midstates",
+      "exit_code": 0,
+      "output": "{\n  \"status\": \"passed\",\n  \"cases\": 1920,\n  \"protocols\": [\n    \"V1\",\n    \"V2 standard\",\n    \"V2 extended\"\n  ],\n  \"asic_models\": [\n    \"BM1397\",\n    \"BM1366\",\n    \"BM1368\",\n    \"BM1370\",\n    \"BM1373\"\n  ],\n  \"bm1370_midstate_calls_removed_in_cases\": 1248,\n  \"baseline_commit\": \"d212a0f948cb3ffd90c7ca9572e9b2cf2d865d80\",\n  \"checks\": [\n    \"actual BM1370 packet body unchanged\",\n    \"actual header and share difficulty unchanged\",\n    \"non-BM1370 used midstates unchanged\",\n    \"session metadata propagation\",\n    \"zero optional fields\"\n  ],\n  \"limits\": \"Host-isolated job functions only; no ESP-IDF firmware build, hardware throughput, network, or RTOS validation.\"\n}\n"
+    },
+    {
+      "name": "session",
+      "exit_code": 0,
+      "output": "PASS: actual V1 writer/dispatcher: complete and short writes, total deadline, failures, timestamps, session/pool/protocol guards, close/send lifetime serialization.\n"
+    },
+    {
+      "name": "queue",
+      "exit_code": 0,
+      "output": "PASS: actual TX queue: full queue block bypass, owned strings, failure fallback, authorization wait/reconnect/timeout, stale/failed dispatch counters.\n"
+    },
+    {
+      "name": "result",
+      "exit_code": 0,
+      "output": "PASS: 13 result-task routing, exact-candidate priority, self-test, and snapshot-ownership cases\n"
+    },
+    {
+      "name": "launcher",
+      "exit_code": 0,
+      "output": ".....\n----------------------------------------------------------------------\nRan 5 tests in 1.836s\n\nOK\n"
+    }
+  ],
+  "sanitizer_note": "Queue and result integration checks used AddressSanitizer and UndefinedBehaviorSanitizer with LeakSanitizer disabled under ptrace. Ownership is also checked by the harness.",
+  "upstream_design": "https://github.com/bitaxeorg/ESP-Miner/pull/2087",
+  "limits": [
+    "RTOS scheduling, ESP-IDF linking, hardware UART and power behavior were not tested.",
+    "V1 uses the async path. V2 transport remains synchronous.",
+    "Candidate detection identifies a hash meeting nBits, not an accepted block.",
+    "Ordinary queue overflow is counted and dropped. Direct block candidates bypass that queue policy; network or snapshot-allocation failures can still prevent delivery."
+  ],
+  "package_check": {
+    "status": "passed",
+    "checks": [
+      "git apply --check against original source",
+      "installer check-only leaves clean tree",
+      "complete application matches all modified-source hashes",
+      "repeat application is idempotent",
+      "unexpected local source edits are refused"
+    ]
+  }
+}
