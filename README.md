@@ -30,7 +30,7 @@ The download contains exactly:
 
 | File | Purpose |
 | --- | --- |
-| `NeonTide-Axe-0.1.0-exp.bin` | Experimental application image |
+| `esp-miner.bin` | Experimental application image, using the filename required by AxeOS |
 | `SHA256SUMS.txt` | Checksum of that image |
 | `neontide-build-receipt.json` | Source, patch, toolchain, CI run, and binary identity |
 
@@ -43,6 +43,35 @@ on the miner and whether useful mining work improves.
 payout settings, flash or erase hardware, merge a factory image, or publish a
 GitHub Release. The `.bin` is an application image, not a full factory recovery
 image. Keep the device's current settings and recovery firmware before its trial.
+
+## Try the candidate on one Gamma
+
+This is an experimental trial for the **Gamma 602 / BM1370**. Keep its current
+settings and stock firmware available, with a USB data cable for recovery if
+needed. Use the same frequency, voltage, cooling, and pool settings for the
+comparison.
+
+1. Download the artifact from a successful build and unzip it. Keep
+   `esp-miner.bin`, `SHA256SUMS.txt`, and the receipt together. AxeOS requires the
+   binary's filename to be exactly **`esp-miner.bin`**; the artifact ZIP and
+   receipt identify the experimental version.
+2. In Terminal, from the extracted artifact folder, verify the download with
+   `shasum -a 256 -c SHA256SUMS.txt`. Continue when it reports `esp-miner.bin: OK`.
+3. Open the selected Gamma's AxeOS page on your local network. Select **Update**
+   in the menu.
+4. Under **Update Firmware**, click **Browse** and choose `esp-miner.bin`.
+   **Selecting the file starts the upload immediately.** This image includes the
+   AxeOS interface, so a separate web-interface upload is unnecessary.
+5. Keep power connected and wait for the success message and automatic page
+   reload when the miner returns.
+6. Confirm **Current Version** is `neontide-0.1.0-exp`, check the existing pool and
+   operating settings, and confirm accepted shares resume. Record rejects,
+   errors, temperatures, power, uptime, and the new TX counters during the trial.
+
+The first short run checks operation. A sustained comparison of accepted work
+at the same settings is needed before claiming an improvement. If the candidate
+is unstable, restore the saved stock application through **Update Firmware**
+when the web interface is reachable; USB recovery is the fallback if it is not.
 
 ## Source and changes
 

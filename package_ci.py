@@ -15,7 +15,7 @@ BASE_COMMIT = 'd212a0f948cb3ffd90c7ca9572e9b2cf2d865d80'
 VERSION = 'neontide-0.1.0-exp'
 TARGET = 'esp32s3'
 IDF_VERSION = 'ESP-IDF v6.0.2'
-BINARY_NAME = 'NeonTide-Axe-0.1.0-exp.bin'
+BINARY_NAME = 'esp-miner.bin'
 
 
 def require(condition, message):
