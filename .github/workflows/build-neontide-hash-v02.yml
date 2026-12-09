@@ -1,6 +1,9 @@
 name: Build NeonTide Axe v0.2 hash engine
 
 on:
+  push:
+    branches: ['build/v02-j750']
+    paths: ['.github/workflows/build-neontide-hash-v02.yml']
   workflow_dispatch:
     inputs:
       job_interval:
@@ -62,7 +65,7 @@ jobs:
           esp_idf_version: v6.0.2
           target: esp32s3
           path: firmware
-          command: bash ../kit/tools/build-v02.sh ${{ inputs.job_interval }}
+          command: bash ../kit/tools/build-v02.sh ${{ inputs.job_interval || '750' }}
 
       - name: Validate and package the application image
         run: >-
@@ -70,14 +73,14 @@ jobs:
           --source firmware
           --kit kit
           --output kit/artifacts
-          --interval ${{ inputs.job_interval }}
+          --interval ${{ inputs.job_interval || '750' }}
 
       - name: Upload the experimental application and its receipt
         uses: actions/upload-artifact@v4
         with:
-          name: NeonTide-Axe-0.2.0-j${{ inputs.job_interval }}-application
+          name: NeonTide-Axe-0.2.0-j${{ inputs.job_interval || '750' }}-application
           path: |
-            kit/artifacts/NeonTide-Axe-0.2.0-j${{ inputs.job_interval }}.bin
+            kit/artifacts/NeonTide-Axe-0.2.0-j${{ inputs.job_interval || '750' }}.bin
             kit/artifacts/SHA256SUMS.txt
             kit/artifacts/neontide-build-receipt.json
           if-no-files-found: error
