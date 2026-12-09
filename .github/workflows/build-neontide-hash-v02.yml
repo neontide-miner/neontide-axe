@@ -1,0 +1,84 @@
+name: Build NeonTide Axe v0.2 hash engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_interval:
+        description: Gamma 602 job interval (ms); 500 = control
+        required: true
+        default: '750'
+        type: choice
+        options: ['500', '750', '1000']
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out this build kit
+        uses: actions/checkout@v6
+        with:
+          path: kit
+          persist-credentials: false
+
+      - name: Check out the exact upstream firmware and its submodules
+        uses: actions/checkout@v6
+        with:
+          repository: bitaxeorg/ESP-Miner
+          ref: d212a0f948cb3ffd90c7ca9572e9b2cf2d865d80
+          path: firmware
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Apply and verify the reviewed source patch
+        run: python3 kit/apply_neontide.py --source firmware
+
+      - name: Apply the verified v0.2 hash engine patch
+        run: |
+          echo '6780649dbca76f19ab0d14735dca7b847cb14de108bdf7a449f5b92e94e6aaea  kit/patch-kit-v02/hash-engine-only.patch' | sha256sum -c -
+          git -C firmware apply --check ../kit/patch-kit-v02/hash-engine-only.patch
+          git -C firmware apply ../kit/patch-kit-v02/hash-engine-only.patch
+
+      - name: Set up the upstream frontend runtime
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24.14.0'
+
+      - name: Build the embedded AxeOS interface
+        working-directory: firmware/main/http_server/axe-os
+        run: |
+          npm ci
+          npm run build
+
+      - name: Compile with the upstream ESP-IDF toolchain
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v6.0.2
+          target: esp32s3
+          path: firmware
+          command: bash ../kit/tools/build-v02.sh ${{ inputs.job_interval }}
+
+      - name: Validate and package the application image
+        run: >-
+          python3 kit/tools/package_v02.py
+          --source firmware
+          --kit kit
+          --output kit/artifacts
+          --interval ${{ inputs.job_interval }}
+
+      - name: Upload the experimental application and its receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: NeonTide-Axe-0.2.0-j${{ inputs.job_interval }}-application
+          path: |
+            kit/artifacts/NeonTide-Axe-0.2.0-j${{ inputs.job_interval }}.bin
+            kit/artifacts/SHA256SUMS.txt
+            kit/artifacts/neontide-build-receipt.json
+          if-no-files-found: error
+          retention-days: 14

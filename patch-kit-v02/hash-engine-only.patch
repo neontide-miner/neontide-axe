@@ -1,0 +1,130 @@
+diff --git a/components/asic/CMakeLists.txt b/components/asic/CMakeLists.txt
+index 0a962b4..107a843 100644
+--- a/components/asic/CMakeLists.txt
++++ b/components/asic/CMakeLists.txt
+@@ -27,3 +27,10 @@ target_include_directories(${COMPONENT_LIB} PRIVATE
+     "${CMAKE_CURRENT_LIST_DIR}/../../main"
+     "${CMAKE_CURRENT_LIST_DIR}/../../main/tasks"
+ )
++
++# Explicit experimental interval, defaulting to the unchanged 500 ms control.
++set(NEONTIDE_JOB_INTERVAL_MS "500" CACHE STRING "Gamma 602 job refresh interval")
++if(NOT NEONTIDE_JOB_INTERVAL_MS MATCHES "^(500|750|1000)$")
++    message(FATAL_ERROR "Unsupported NeonTide job interval")
++endif()
++target_compile_definitions(${COMPONENT_LIB} PRIVATE NEONTIDE_JOB_INTERVAL_MS=${NEONTIDE_JOB_INTERVAL_MS})
+diff --git a/components/asic/asic.c b/components/asic/asic.c
+index 66b0f41..78f529b 100644
+--- a/components/asic/asic.c
++++ b/components/asic/asic.c
+@@ -9,6 +9,7 @@
+ #include "bm1373.h"
+ 
+ #include "asic.h"
++#include "neontide_hash_schedule.h"
+ #include "global_state.h"
+ #include "mining.h"
+ #include "device_config.h"
+@@ -179,9 +180,13 @@ double ASIC_get_asic_job_frequency_ms(GlobalState * GLOBAL_STATE)
+         case BM1397:
+             // no version-rolling so same Nonce Space is splitted between Big Cores
+             return calculate_bm_timeout_ms(freq, asic_count, small_cores, cores, 4, 1.0, asic_default_timeout_divided);
++        case BM1370:
++            if (neontide_gamma602_enabled(GLOBAL_STATE->DEVICE_CONFIG.board_version, asic_count)) {
++                return NEONTIDE_JOB_INTERVAL_MS;
++            }
++            return asic_default_timeout_divided;
+         case BM1366:
+         case BM1368:
+-        case BM1370:
+         case BM1373:
+             return asic_default_timeout_divided;
+     }
+diff --git a/components/asic/bm1370.c b/components/asic/bm1370.c
+index 349b149..ffe7b59 100644
+--- a/components/asic/bm1370.c
++++ b/components/asic/bm1370.c
+@@ -7,6 +7,9 @@
+ #include "utils.h"
+ 
+ #include "esp_log.h"
++#include "esp_timer.h"
++#include "neontide_hash_schedule.h"
++#include <inttypes.h>
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+ #include "frequency_transition_bmXX.h"
+@@ -344,6 +347,36 @@ int BM1370_set_max_baud(void)
+ 
+ static uint8_t id = 0;
+ 
++// Called by the single job producer. This measures host dispatch attempts,
++// not hardware idle time, UART delivery confirmation, or accepted hashes.
++static void neontide_record_dispatch(int64_t now, int64_t send_us)
++{
++    static int64_t last, window_start, gap_sum, gap_max, send_sum, send_max;
++    static uint32_t jobs, gaps;
++    if (window_start == 0) window_start = now;
++    if (last != 0) {
++        int64_t gap = now - last;
++        gap_sum += gap;
++        if (gap > gap_max) gap_max = gap;
++        gaps++;
++    }
++    last = now;
++    jobs++;
++    send_sum += send_us;
++    if (send_us > send_max) send_max = send_us;
++    if (now - window_start >= 60000000) {
++        ESP_LOGI("neontide_hash", "interval_ms=%d attempts=%" PRIu32
++                 " gap_samples=%" PRIu32 " mean_gap_us=%" PRId64
++                 " max_gap_us=%" PRId64 " mean_send_us=%" PRId64
++                 " max_send_us=%" PRId64,
++                 NEONTIDE_JOB_INTERVAL_MS, jobs, gaps,
++                 gaps ? gap_sum / gaps : 0, gap_max, send_sum / jobs, send_max);
++        window_start = now;
++        gap_sum = gap_max = send_sum = send_max = 0;
++        jobs = gaps = 0;
++    }
++}
++
+ void BM1370_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
+ {
+     BM1370_job job;
+@@ -374,7 +407,14 @@ void BM1370_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
+     ESP_LOGI(TAG, "⁠​‌‌​​​‌​​‌‌​‌​​‌​‌‌‌​‌​​​‌‌​​​​‌​‌‌‌‌​​​​‌‌​​‌​‌⁠Send Job: %02X", job.job_id);
+     #endif
+ 
+-    _send_BM1370((TYPE_JOB | GROUP_SINGLE | CMD_WRITE), (uint8_t *)&job, sizeof(BM1370_job), BM1370_DEBUG_WORK);
++    if (neontide_gamma602_enabled(GLOBAL_STATE->DEVICE_CONFIG.board_version,
++                                  GLOBAL_STATE->DEVICE_CONFIG.family.asic_count)) {
++        int64_t start = esp_timer_get_time();
++        _send_BM1370((TYPE_JOB | GROUP_SINGLE | CMD_WRITE), (uint8_t *)&job, sizeof(BM1370_job), BM1370_DEBUG_WORK);
++        neontide_record_dispatch(start, esp_timer_get_time() - start);
++    } else {
++        _send_BM1370((TYPE_JOB | GROUP_SINGLE | CMD_WRITE), (uint8_t *)&job, sizeof(BM1370_job), BM1370_DEBUG_WORK);
++    }
+ }
+ 
+ task_result * BM1370_process_work(GlobalState * GLOBAL_STATE)
+diff --git a/components/asic/include/neontide_hash_schedule.h b/components/asic/include/neontide_hash_schedule.h
+new file mode 100644
+index 0000000..5775336
+--- /dev/null
++++ b/components/asic/include/neontide_hash_schedule.h
+@@ -0,0 +1,15 @@
++#ifndef NEONTIDE_HASH_SCHEDULE_H
++#define NEONTIDE_HASH_SCHEDULE_H
++#include <stdbool.h>
++#include <string.h>
++#ifndef NEONTIDE_JOB_INTERVAL_MS
++#define NEONTIDE_JOB_INTERVAL_MS 500
++#endif
++#if NEONTIDE_JOB_INTERVAL_MS != 500 && NEONTIDE_JOB_INTERVAL_MS != 750 && NEONTIDE_JOB_INTERVAL_MS != 1000
++#error "Unsupported NeonTide experimental job interval"
++#endif
++static inline bool neontide_gamma602_enabled(const char *board, int chips)
++{
++    return board != 0 && chips == 1 && strcmp(board, "602") == 0;
++}
++#endif
